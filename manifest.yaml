@@ -1,0 +1,24 @@
+manifestVersion: 1
+
+name: "@gklijs/vados"
+version: "2026.10.14.2"
+description: "Wraps the Vados static site generator CLI (vados check, generate, page, image, social, menu, footer, luma-event) for use in swamp workflows"
+repository: "https://github.com/gklijs/vados-swamp"
+license: MIT
+paths:
+  base: manifest
+
+behaviors:
+  - vados.ts
+
+additionalFiles:
+  - README.md
+  - LICENSE.md
+
+labels:
+  - vados
+  - static-site
+  - generator
+  - bulma
+  - rust
+  - content-management
