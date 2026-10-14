@@ -1,7 +1,7 @@
 manifestVersion: 1
 
 name: "@gklijs/vados"
-version: "2026.10.14.2"
+version: "2026.10.14.10"
 description: "Wraps the Vados static site generator CLI (vados check, generate, page, image, social, menu, footer, luma-event) for use in swamp workflows"
 repository: "https://github.com/gklijs/vados-swamp"
 license: MIT

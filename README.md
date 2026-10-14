@@ -7,15 +7,15 @@ Vados is a Rust tool that generates static HTML sites from a file-tree structure
 ## Installation
 
 ```bash
-swamp datastore setup extension @gklijs/vados
+swamp extension pull @gklijs/vados
 ```
 
 ## Usage
 
-Create a model with `type: @gklijs/vados` and call methods directly:
+Create a behavior with `type: @gklijs/vados` and call methods directly:
 
 ```bash
-swamp model create @gklijs/vados my-site
+swamp behavior create @gklijs/vados my-site
 ```
 
 ### Check (validate without writing)
@@ -23,7 +23,7 @@ swamp model create @gklijs/vados my-site
 Validates your source and image trees for missing alt text, broken references, and other issues — exits non-zero on errors only:
 
 ```bash
-swamp model call @gklijs/vados my-site check
+swamp behavior run @gklijs/vados check my-site
 ```
 
 ### Generate (publish a site)
@@ -31,26 +31,36 @@ swamp model call @gklijs/vados my-site check
 Reads the source and image trees and publishes a complete site to the destination directory:
 
 ```bash
-swamp model call @gklijs/vados my-site generate \
-  --config '{"destination": "dist"}'
+swamp behavior run @gklijs/vados generate my-site \
+  --input '{"destination": "dist"}'
 ```
 
 ### Page management
 
-Create a new page with a title, optional content file, and optional hero image:
+Create a new page with a title, optional content file, and optional hero image (`imageRef` attaches an existing image as the page hero):
 
 ```bash
-swamp model call @gklijs/vados my-site page_new \
-  --config '{"path": "/blog/hello-world", "title": "Hello World", "content": "hello.md"}'
+swamp behavior run @gklijs/vados page_new my-site \
+  --input '{"path": "/blog/hello-world", "title": "Hello World", "content": "hello.md"}'
+```
+
+Attach an image to an existing page — either register a new one or reuse a declared image by reference. The first image attached becomes the page hero unless `as` overrides the role:
+
+```bash
+swamp behavior run @gklijs/vados page_add_image my-site \
+  --input '{"path": "/team", "existingReference": "/team/alice", "as": "hero"}'
+
+swamp behavior run @gklijs/vados page_add_image my-site \
+  --input '{"path": "/team", "dir": "team", "fileName": "bob.jpg", "altText": "Bob smiling", "as": "notification", "side": "left", "caption": "Bob at the offsite"}'
 ```
 
 ### Image management
 
-Register an image with alt text (required by `vados check`):
+Register an image with alt text (required by `vados check`). `dir` is optional — omit it for the image root:
 
 ```bash
-swamp model call @gklijs/vados my-site image_add \
-  --config '{"dir": "team", "fileName": "alice.jpg", "altText": "Alice smiling"}'
+swamp behavior run @gklijs/vados image_add my-site \
+  --input '{"dir": "team", "fileName": "alice.jpg", "altText": "Alice smiling"}'
 ```
 
 ### Social links
@@ -58,15 +68,25 @@ swamp model call @gklijs/vados my-site image_add \
 Add a social link — recognized providers use `provider` + `handle`:
 
 ```bash
-swamp model call @gklijs/vados my-site social_add \
-  --config '{"provider": "github", "handle": "gklijs"}'
+swamp behavior run @gklijs/vados social_add my-site \
+  --input '{"provider": "github", "handle": "gklijs"}'
 ```
 
 For unrecognized providers, use `url` with `icon`, `brandColor`, and `label`:
 
 ```bash
-swamp model call @gklijs/vados my-site social_add \
-  --config '{"url": "https://bsky.app/profile/gklijs", "icon": "bluesky", "label": "Bluesky"}'
+swamp behavior run @gklijs/vados social_add my-site \
+  --input '{"url": "https://bsky.app/profile/gklijs", "icon": "bluesky", "label": "Bluesky"}'
+```
+
+Update or remove an existing link by matching a substring of its url (`index` disambiguates when several match):
+
+```bash
+swamp behavior run @gklijs/vados social_update my-site \
+  --input '{"match": "bsky.app", "url": "https://bsky.app/profile/other", "icon": "bluesky", "label": "Bluesky"}'
+
+swamp behavior run @gklijs/vados social_remove my-site \
+  --input '{"match": "bsky.app"}'
 ```
 
 ### Menu items
@@ -74,8 +94,8 @@ swamp model call @gklijs/vados my-site social_add \
 Append an entry to the main menu (`title` required for external URLs):
 
 ```bash
-swamp model call @gklijs/vados my-site menu_add_item \
-  --config '{"url": "/blog", "title": "Blog"}'
+swamp behavior run @gklijs/vados menu_add_item my-site \
+  --input '{"url": "/blog", "title": "Blog"}'
 ```
 
 ### Footer
@@ -83,17 +103,17 @@ swamp model call @gklijs/vados my-site menu_add_item \
 Replace the site-wide footer content reference:
 
 ```bash
-swamp model call @gklijs/vados my-site footer_set \
-  --config '{"content": "footer.md"}'
+swamp behavior run @gklijs/vados footer_set my-site \
+  --input '{"content": "footer.md"}'
 ```
 
 ### Luma events
 
-Link a Luma event to a page (event ID must be of the form `evt-...`):
+Link a Luma event to a page (event ID must be of the form `evt-...`). `display` is one of `event-page` (default), `register-button`, or `both`:
 
 ```bash
-swamp model call @gklijs/vados my-site page_luma_event \
-  --config '{"path": "/events", "eventId": "evt-AbC123", "title": "Spring jam"}'
+swamp behavior run @gklijs/vados page_luma_event my-site \
+  --input '{"path": "/events", "eventId": "evt-AbC123", "title": "Spring jam", "display": "both"}'
 ```
 
 ## Global arguments
@@ -113,8 +133,11 @@ swamp model call @gklijs/vados my-site page_luma_event \
 | `check` | Validate the source tree without writing anything |
 | `generate` | Publish a complete site to the destination directory |
 | `page_new` | Create a new page.json for a path not yet in the tree |
+| `page_add_image` | Attach an image to an existing page as hero or notification |
 | `image_add` | Register one image with required alt text |
 | `social_add` | Add a social link (recognized or unrecognized provider) |
+| `social_update` | Replace an existing social link |
+| `social_remove` | Remove an existing social link |
 | `menu_add_item` | Append an entry to the main menu |
 | `footer_set` | Replace the site-wide footer content reference |
 | `page_luma_event` | Link a Luma event to a page |
@@ -136,6 +159,16 @@ data.latest("result", "generate").attributes.exitCode
 data.latest("result", "generate").attributes.stdout
 data.latest("result", "generate").attributes.durationMs
 ```
+
+## Development
+
+```bash
+deno test vados_test.ts
+swamp extension quality manifest.yaml
+swamp extension push manifest.yaml --dry-run
+```
+
+`swamp extension quality` and `push` resolve the extension through a swamp repository; run them inside one or pass `--repo-dir`.
 
 ## License
 

@@ -1,102 +1,44 @@
 // vados_test.ts
 /**
  * Tests for the Vados swamp extension.
- * Covers argument schema validation, result schema parsing, and
- * command-argument building — all pure logic, no network or subprocess.
+ * Covers argument schema validation and command-argument building against
+ * the real exported schemas and builders — all pure logic, no network or
+ * subprocess.
  *
  * @module
  */
 import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.6";
-import { z } from "npm:zod@4.4.3";
+import {
+  createModelTestContext,
+  withMockedCommand,
+} from "jsr:@swamp-club/swamp-testing@0.20261011.51";
+import {
+  behavior,
+  buildCheckArgs,
+  buildFooterSetArgs,
+  buildGenerateArgs,
+  buildImageAddArgs,
+  buildLumaEventArgs,
+  buildMenuAddItemArgs,
+  buildPageAddImageArgs,
+  buildPageNewArgs,
+  buildSocialAddArgs,
+  buildSocialRemoveArgs,
+  buildSocialUpdateArgs,
+  FooterSetArgsSchema,
+  GlobalArgsSchema,
+  ImageAddArgsSchema,
+  LumaEventArgsSchema,
+  MenuAddItemArgsSchema,
+  PageAddImageArgsSchema,
+  PageNewArgsSchema,
+  SocialAddArgsSchema,
+  SocialRemoveArgsSchema,
+  SocialUpdateArgsSchema,
+  VadosResultSchema,
+} from "./vados.ts";
 
-const GlobalArgsSchema = z.object({
-  vadosBin: z.string().default("vados"),
-  source: z.string().default("root"),
-  imgSource: z.string().default("imgroot"),
-  destination: z.string().default("public"),
-  timeout: z.number().int().min(1000).max(120000).default(60000),
-});
-
-const PageNewArgsSchema = z.object({
-  path: z.string().min(1).describe("Page URL path"),
-  title: z.string().min(1).describe("Page title"),
-  content: z.string().optional(),
-  imageRef: z.string().optional(),
-  asHero: z.boolean().optional(),
-  asNotification: z.boolean().optional(),
-});
-
-const SocialAddArgsSchema = z.object({
-  provider: z.string().optional(),
-  handle: z.string().optional(),
-  url: z.string().url().optional(),
-  icon: z.string().optional(),
-  brandColor: z.string().optional(),
-  label: z.string().optional(),
-});
-
-const MenuAddItemArgsSchema = z.object({
-  url: z.string().min(1),
-  title: z.string().optional(),
-});
-
-const VadosResultSchema = z.object({
-  command: z.string(),
-  exitCode: z.number(),
-  stdout: z.string(),
-  stderr: z.string(),
-  durationMs: z.number(),
-  succeeded: z.boolean(),
-  ranAt: z.string(),
-});
-
-/** Builds the vados subcommand and flags for a page new operation. */
-function buildPageNewArgs(
-  args: z.infer<typeof PageNewArgsSchema>,
-  opts: { source: string; imgSource: string },
-): string[] {
-  const parts: string[] = ["new", "--source", opts.source];
-  parts.push("--path", args.path);
-  parts.push("--title", args.title);
-  if (args.content) {
-    parts.push("--content", args.content);
-  }
-  if (args.imageRef) {
-    parts.push("--img-source", opts.imgSource, "--image", args.imageRef);
-    if (args.asHero) {
-      parts.push("--as", "hero");
-    }
-    if (args.asNotification) {
-      parts.push("--as", "notification");
-    }
-  }
-  return parts;
-}
-
-/** Builds the vados subcommand and flags for a social add operation. */
-function buildSocialAddArgs(
-  args: z.infer<typeof SocialAddArgsSchema>,
-  opts: { source: string },
-): string[] {
-  const parts: string[] = ["add", "--source", opts.source];
-  if (args.provider) {
-    parts.push("--provider", args.provider);
-    parts.push("--handle", args.handle ?? "");
-  }
-  if (args.url) {
-    parts.push("--url", args.url);
-    if (args.icon) {
-      parts.push("--icon", args.icon);
-    }
-    if (args.brandColor) {
-      parts.push("--brand-color", args.brandColor);
-    }
-    if (args.label) {
-      parts.push("--label", args.label);
-    }
-  }
-  return parts;
-}
+const ROOTS = { source: "root", imgSource: "imgroot" };
 
 Deno.test("GlobalArgsSchema applies correct defaults", () => {
   const parsed = GlobalArgsSchema.parse({});
@@ -112,6 +54,10 @@ Deno.test("PageNewArgsSchema requires path and title", () => {
     () => PageNewArgsSchema.parse({ url: "/test" }),
     Error,
   );
+  assertThrows(
+    () => PageNewArgsSchema.parse({ path: "/test" }),
+    Error,
+  );
 });
 
 Deno.test("PageNewArgsSchema accepts minimal args", () => {
@@ -123,21 +69,26 @@ Deno.test("PageNewArgsSchema accepts minimal args", () => {
   assertEquals(parsed.title, "My Post");
   assertEquals(parsed.content, undefined);
   assertEquals(parsed.imageRef, undefined);
-  assertEquals(parsed.asHero, undefined);
+  assertEquals(parsed.order, undefined);
 });
 
-Deno.test("PageNewArgsSchema accepts inline image options", () => {
+Deno.test("PageNewArgsSchema accepts content, hero image, and extras", () => {
   const parsed = PageNewArgsSchema.parse({
     path: "/team",
     title: "Team",
     content: "team.md",
     imageRef: "/team/alice",
-    asHero: true,
-    asNotification: false,
+    subTitle: "The people",
+    icon: "account-group",
+    summary: "Who we are",
+    order: 2,
   });
   assertEquals(parsed.content, "team.md");
   assertEquals(parsed.imageRef, "/team/alice");
-  assertEquals(parsed.asHero, true);
+  assertEquals(parsed.subTitle, "The people");
+  assertEquals(parsed.icon, "account-group");
+  assertEquals(parsed.summary, "Who we are");
+  assertEquals(parsed.order, 2);
 });
 
 Deno.test("PageNewArgsSchema rejects empty path", () => {
@@ -145,6 +96,104 @@ Deno.test("PageNewArgsSchema rejects empty path", () => {
     () => PageNewArgsSchema.parse({ path: "", title: "Test" }),
     Error,
   );
+});
+
+Deno.test("PageAddImageArgsSchema accepts a new image with alt text", () => {
+  const parsed = PageAddImageArgsSchema.parse({
+    path: "/team",
+    dir: "team",
+    fileName: "alice.jpg",
+    altText: "Alice smiling",
+  });
+  assertEquals(parsed.fileName, "alice.jpg");
+  assertEquals(parsed.altText, "Alice smiling");
+});
+
+Deno.test("PageAddImageArgsSchema accepts an existing reference", () => {
+  const parsed = PageAddImageArgsSchema.parse({
+    path: "/team",
+    existingReference: "/team/alice",
+    as: "hero",
+  });
+  assertEquals(parsed.existingReference, "/team/alice");
+  assertEquals(parsed.as, "hero");
+});
+
+Deno.test("PageAddImageArgsSchema rejects both naming modes at once", () => {
+  assertThrows(
+    () =>
+      PageAddImageArgsSchema.parse({
+        path: "/team",
+        existingReference: "/team/alice",
+        fileName: "alice.jpg",
+        altText: "Alice smiling",
+      }),
+    Error,
+  );
+});
+
+Deno.test("PageAddImageArgsSchema rejects neither naming mode", () => {
+  assertThrows(
+    () => PageAddImageArgsSchema.parse({ path: "/team" }),
+    Error,
+  );
+});
+
+Deno.test("PageAddImageArgsSchema rejects altText with existing reference", () => {
+  assertThrows(
+    () =>
+      PageAddImageArgsSchema.parse({
+        path: "/team",
+        existingReference: "/team/alice",
+        altText: "Alice smiling",
+      }),
+    Error,
+  );
+});
+
+Deno.test("PageAddImageArgsSchema requires altText for a new image", () => {
+  assertThrows(
+    () =>
+      PageAddImageArgsSchema.parse({
+        path: "/team",
+        fileName: "alice.jpg",
+      }),
+    Error,
+  );
+});
+
+Deno.test("PageAddImageArgsSchema rejects unknown role or side", () => {
+  assertThrows(
+    () =>
+      PageAddImageArgsSchema.parse({
+        path: "/team",
+        existingReference: "/team/alice",
+        as: "Hero",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      PageAddImageArgsSchema.parse({
+        path: "/team",
+        existingReference: "/team/alice",
+        side: "top",
+      }),
+    Error,
+  );
+});
+
+Deno.test("ImageAddArgsSchema requires fileName and altText, dir optional", () => {
+  assertThrows(
+    () => ImageAddArgsSchema.parse({ fileName: "alice.jpg" }),
+    Error,
+  );
+  const parsed = ImageAddArgsSchema.parse({
+    fileName: "alice.jpg",
+    altText: "Alice smiling",
+  });
+  assertEquals(parsed.dir, undefined);
+  assertEquals(parsed.altText, "Alice smiling");
 });
 
 Deno.test("SocialAddArgsSchema accepts provider+handle", () => {
@@ -168,10 +217,37 @@ Deno.test("SocialAddArgsSchema accepts url+icon+label", () => {
   assertEquals(parsed.icon, "bluesky");
 });
 
-Deno.test("SocialAddArgsSchema accepts empty args (no required fields)", () => {
-  const parsed = SocialAddArgsSchema.parse({});
-  assertEquals(parsed.provider, undefined);
-  assertEquals(parsed.url, undefined);
+Deno.test("SocialAddArgsSchema rejects provider without handle", () => {
+  assertThrows(
+    () => SocialAddArgsSchema.parse({ provider: "github" }),
+    Error,
+  );
+});
+
+Deno.test("SocialAddArgsSchema rejects handle without provider", () => {
+  assertThrows(
+    () => SocialAddArgsSchema.parse({ handle: "gklijs" }),
+    Error,
+  );
+});
+
+Deno.test("SocialAddArgsSchema rejects provider and url together", () => {
+  assertThrows(
+    () =>
+      SocialAddArgsSchema.parse({
+        provider: "github",
+        handle: "gklijs",
+        url: "https://example.com",
+      }),
+    Error,
+  );
+});
+
+Deno.test("SocialAddArgsSchema rejects empty args", () => {
+  assertThrows(
+    () => SocialAddArgsSchema.parse({}),
+    Error,
+  );
 });
 
 Deno.test("SocialAddArgsSchema rejects invalid URL", () => {
@@ -179,6 +255,29 @@ Deno.test("SocialAddArgsSchema rejects invalid URL", () => {
     () => SocialAddArgsSchema.parse({ url: "not-a-url" }),
     Error,
   );
+});
+
+Deno.test("SocialUpdateArgsSchema requires match and a link", () => {
+  assertThrows(
+    () => SocialUpdateArgsSchema.parse({ match: "example.com" }),
+    Error,
+  );
+  const parsed = SocialUpdateArgsSchema.parse({
+    match: "example.com",
+    index: 1,
+    url: "https://example.org",
+  });
+  assertEquals(parsed.match, "example.com");
+  assertEquals(parsed.index, 1);
+});
+
+Deno.test("SocialRemoveArgsSchema requires match", () => {
+  assertThrows(
+    () => SocialRemoveArgsSchema.parse({}),
+    Error,
+  );
+  const parsed = SocialRemoveArgsSchema.parse({ match: "example.com" });
+  assertEquals(parsed.match, "example.com");
 });
 
 Deno.test("MenuAddItemArgsSchema requires url", () => {
@@ -194,65 +293,389 @@ Deno.test("MenuAddItemArgsSchema accepts internal url without title", () => {
   assertEquals(parsed.title, undefined);
 });
 
+Deno.test("MenuAddItemArgsSchema requires title for external url", () => {
+  assertThrows(
+    () => MenuAddItemArgsSchema.parse({ url: "https://example.com" }),
+    Error,
+  );
+  const parsed = MenuAddItemArgsSchema.parse({
+    url: "https://example.com",
+    title: "Example",
+    icon: "globe",
+  });
+  assertEquals(parsed.title, "Example");
+});
+
+Deno.test("FooterSetArgsSchema requires content", () => {
+  assertThrows(
+    () => FooterSetArgsSchema.parse({}),
+    Error,
+  );
+  const parsed = FooterSetArgsSchema.parse({ content: "footer.md" });
+  assertEquals(parsed.content, "footer.md");
+});
+
+Deno.test("LumaEventArgsSchema requires an evt-... event id", () => {
+  assertThrows(
+    () =>
+      LumaEventArgsSchema.parse({
+        path: "/events",
+        eventId: "abc",
+        title: "Jam",
+      }),
+    Error,
+  );
+  const parsed = LumaEventArgsSchema.parse({
+    path: "/events",
+    eventId: "evt-AbC123",
+    title: "Jam",
+  });
+  assertEquals(parsed.eventId, "evt-AbC123");
+  assertEquals(parsed.display, "event-page");
+});
+
+Deno.test("LumaEventArgsSchema accepts all display values", () => {
+  for (const display of ["event-page", "register-button", "both"]) {
+    const parsed = LumaEventArgsSchema.parse({
+      path: "/events",
+      eventId: "evt-a1",
+      title: "Jam",
+      display,
+    });
+    assertEquals(parsed.display, display);
+  }
+  assertThrows(
+    () =>
+      LumaEventArgsSchema.parse({
+        path: "/events",
+        eventId: "evt-a1",
+        title: "Jam",
+        display: "eventPage",
+      }),
+    Error,
+  );
+});
+
+Deno.test("buildCheckArgs and buildGenerateArgs build correct argument arrays", () => {
+  assertEquals(buildCheckArgs(ROOTS), [
+    "check",
+    "--source",
+    "root",
+    "--img-source",
+    "imgroot",
+  ]);
+  assertEquals(
+    buildGenerateArgs({ ...ROOTS, destination: "public" }),
+    [
+      "generate",
+      "--source",
+      "root",
+      "--img-source",
+      "imgroot",
+      "--destination",
+      "public",
+    ],
+  );
+});
+
 Deno.test("buildPageNewArgs builds correct argument array", () => {
   const args = buildPageNewArgs(
-    { path: "/blog/post1", title: "My Post" },
-    { source: "root", imgSource: "imgroot" },
+    PageNewArgsSchema.parse({ path: "/blog/post1", title: "My Post" }),
+    ROOTS,
   );
-  assertEquals(args[0], "new");
-  assertEquals(args[1], "--source");
-  assertEquals(args[2], "root");
-  assertEquals(args[3], "--path");
-  assertEquals(args[4], "/blog/post1");
-  assertEquals(args[5], "--title");
-  assertEquals(args[6], "My Post");
+  assertEquals(args, [
+    "page",
+    "new",
+    "--source",
+    "root",
+    "--path",
+    "/blog/post1",
+    "--title",
+    "My Post",
+  ]);
 });
 
 Deno.test("buildPageNewArgs includes optional flags when set", () => {
   const args = buildPageNewArgs(
-    {
+    PageNewArgsSchema.parse({
       path: "/team",
       title: "Team",
       content: "team.md",
       imageRef: "/team/alice",
-      asHero: true,
-    },
-    { source: "root", imgSource: "imgroot" },
+      subTitle: "The people",
+      icon: "account-group",
+      summary: "Who we are",
+      order: 2,
+    }),
+    ROOTS,
   );
-  assertEquals(args.includes("--content"), true);
-  assertEquals(args.includes("team.md"), true);
-  assertEquals(args.includes("/team/alice"), true);
-  assertEquals(args.includes("--as"), true);
-  assertEquals(args.includes("hero"), true);
+  assertEquals(args, [
+    "page",
+    "new",
+    "--source",
+    "root",
+    "--path",
+    "/team",
+    "--title",
+    "Team",
+    "--content",
+    "team.md",
+    "--img-source",
+    "imgroot",
+    "--image",
+    "/team/alice",
+    "--sub-title",
+    "The people",
+    "--icon",
+    "account-group",
+    "--summary",
+    "Who we are",
+    "--order",
+    "2",
+  ]);
+});
+
+Deno.test("buildPageAddImageArgs builds new-image and existing-reference forms", () => {
+  const fresh = buildPageAddImageArgs(
+    PageAddImageArgsSchema.parse({
+      path: "/team",
+      dir: "team",
+      fileName: "alice.jpg",
+      altText: "Alice smiling",
+      as: "notification",
+      caption: "Alice at the offsite",
+      side: "left",
+    }),
+    ROOTS,
+  );
+  assertEquals(fresh, [
+    "page",
+    "add-image",
+    "--source",
+    "root",
+    "--img-source",
+    "imgroot",
+    "--path",
+    "/team",
+    "--file-name",
+    "alice.jpg",
+    "--dir",
+    "team",
+    "--alt-text",
+    "Alice smiling",
+    "--as",
+    "notification",
+    "--caption",
+    "Alice at the offsite",
+    "--side",
+    "left",
+  ]);
+
+  const existing = buildPageAddImageArgs(
+    PageAddImageArgsSchema.parse({
+      path: "/team",
+      existingReference: "/team/alice",
+      as: "hero",
+    }),
+    ROOTS,
+  );
+  assertEquals(existing, [
+    "page",
+    "add-image",
+    "--source",
+    "root",
+    "--img-source",
+    "imgroot",
+    "--path",
+    "/team",
+    "--existing-reference",
+    "/team/alice",
+    "--as",
+    "hero",
+  ]);
+});
+
+Deno.test("buildImageAddArgs builds correct argument array", () => {
+  const withDir = buildImageAddArgs(
+    ImageAddArgsSchema.parse({
+      dir: "team",
+      fileName: "alice.jpg",
+      altText: "Alice smiling",
+      title: "Alice",
+    }),
+    { imgSource: "imgroot" },
+  );
+  assertEquals(withDir, [
+    "image",
+    "add",
+    "--img-source",
+    "imgroot",
+    "--dir",
+    "team",
+    "--file-name",
+    "alice.jpg",
+    "--alt-text",
+    "Alice smiling",
+    "--title",
+    "Alice",
+  ]);
+
+  const rootDir = buildImageAddArgs(
+    ImageAddArgsSchema.parse({
+      fileName: "logo.png",
+      altText: "Site logo",
+    }),
+    { imgSource: "imgroot" },
+  );
+  assertEquals(rootDir, [
+    "image",
+    "add",
+    "--img-source",
+    "imgroot",
+    "--file-name",
+    "logo.png",
+    "--alt-text",
+    "Site logo",
+  ]);
 });
 
 Deno.test("buildSocialAddArgs builds provider+handle args", () => {
   const args = buildSocialAddArgs(
-    { provider: "github", handle: "gklijs" },
+    SocialAddArgsSchema.parse({ provider: "github", handle: "gklijs" }),
     { source: "root" },
   );
-  assertEquals(args[0], "add");
-  assertEquals(args.includes("--provider"), true);
-  assertEquals(args.includes("github"), true);
-  assertEquals(args.includes("--handle"), true);
-  assertEquals(args.includes("gklijs"), true);
+  assertEquals(args, [
+    "social",
+    "add",
+    "--source",
+    "root",
+    "--provider",
+    "github",
+    "--handle",
+    "gklijs",
+  ]);
 });
 
 Deno.test("buildSocialAddArgs builds url-based args", () => {
   const args = buildSocialAddArgs(
-    {
+    SocialAddArgsSchema.parse({
       url: "https://example.com",
       icon: "globe",
       label: "Example",
-    },
+    }),
     { source: "root" },
   );
-  assertEquals(args.includes("--url"), true);
-  assertEquals(args.includes("https://example.com"), true);
-  assertEquals(args.includes("--icon"), true);
-  assertEquals(args.includes("globe"), true);
-  assertEquals(args.includes("--label"), true);
-  assertEquals(args.includes("Example"), true);
+  assertEquals(args, [
+    "social",
+    "add",
+    "--source",
+    "root",
+    "--url",
+    "https://example.com",
+    "--icon",
+    "globe",
+    "--label",
+    "Example",
+  ]);
+});
+
+Deno.test("buildSocialUpdateArgs and buildSocialRemoveArgs include match and index", () => {
+  const update = buildSocialUpdateArgs(
+    SocialUpdateArgsSchema.parse({
+      match: "example.com",
+      index: 1,
+      url: "https://example.org",
+    }),
+    { source: "root" },
+  );
+  assertEquals(update, [
+    "social",
+    "update",
+    "--source",
+    "root",
+    "--match",
+    "example.com",
+    "--index",
+    "1",
+    "--url",
+    "https://example.org",
+  ]);
+
+  const remove = buildSocialRemoveArgs(
+    SocialRemoveArgsSchema.parse({ match: "example.com" }),
+    { source: "root" },
+  );
+  assertEquals(remove, [
+    "social",
+    "remove",
+    "--source",
+    "root",
+    "--match",
+    "example.com",
+  ]);
+});
+
+Deno.test("buildMenuAddItemArgs builds correct argument array", () => {
+  const args = buildMenuAddItemArgs(
+    MenuAddItemArgsSchema.parse({ url: "/blog", title: "Blog", icon: "post" }),
+    { source: "root" },
+  );
+  assertEquals(args, [
+    "menu",
+    "add-item",
+    "--source",
+    "root",
+    "--url",
+    "/blog",
+    "--title",
+    "Blog",
+    "--icon",
+    "post",
+  ]);
+});
+
+Deno.test("buildFooterSetArgs builds correct argument array", () => {
+  const args = buildFooterSetArgs(
+    FooterSetArgsSchema.parse({ content: "footer.md" }),
+    { source: "root" },
+  );
+  assertEquals(args, [
+    "footer",
+    "set",
+    "--source",
+    "root",
+    "--content",
+    "footer.md",
+  ]);
+});
+
+Deno.test("buildLumaEventArgs builds correct argument array", () => {
+  const args = buildLumaEventArgs(
+    LumaEventArgsSchema.parse({
+      path: "/events",
+      eventId: "evt-AbC123",
+      title: "Spring jam",
+      display: "both",
+      buttonLabel: "Sign up",
+    }),
+    { source: "root" },
+  );
+  assertEquals(args, [
+    "page",
+    "add-luma-event",
+    "--source",
+    "root",
+    "--path",
+    "/events",
+    "--event-id",
+    "evt-AbC123",
+    "--title",
+    "Spring jam",
+    "--display",
+    "both",
+    "--button-label",
+    "Sign up",
+  ]);
 });
 
 Deno.test("VadosResultSchema validates successful result", () => {
@@ -288,5 +711,135 @@ Deno.test("VadosResultSchema rejects missing required field", () => {
   assertThrows(
     () => VadosResultSchema.parse({ exitCode: 0, stdout: "" }),
     Error,
+  );
+});
+
+type ExecuteContext = Parameters<typeof behavior.methods.check.execute>[1];
+
+function contextFor(
+  options?: Parameters<typeof createModelTestContext>[0],
+) {
+  const created = createModelTestContext(options);
+  return {
+    ...created,
+    context: created.context as unknown as ExecuteContext,
+  };
+}
+
+const GLOBAL_ARGS = GlobalArgsSchema.parse({});
+
+Deno.test("check method runs vados and writes a result resource", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "check",
+  });
+  const { result, calls } = await withMockedCommand(
+    [{ stdout: "check passed\n", code: 0 }],
+    () => behavior.methods.check.execute({}, context),
+  );
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].command, "vados");
+  assertEquals(calls[0].args, [
+    "check",
+    "--source",
+    "root",
+    "--img-source",
+    "imgroot",
+  ]);
+  const written = getWrittenResources();
+  assertEquals(written.length, 1);
+  assertEquals(written[0].specName, "result");
+  assertEquals(written[0].name, "check");
+  assertEquals(written[0].data.succeeded, true);
+  assertEquals(written[0].data.exitCode, 0);
+  assertEquals(written[0].data.stdout, "check passed\n");
+  assertEquals(result.dataHandles.length, 1);
+});
+
+Deno.test("generate method records failures without throwing", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: { ...GLOBAL_ARGS, destination: "dist" },
+    methodName: "generate",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "", stderr: "source tree missing", code: 1 }],
+    () => behavior.methods.generate.execute({}, context),
+  );
+  assertEquals(calls[0].args, [
+    "generate",
+    "--source",
+    "root",
+    "--img-source",
+    "imgroot",
+    "--destination",
+    "dist",
+  ]);
+  const written = getWrittenResources();
+  assertEquals(written[0].name, "generate");
+  assertEquals(written[0].data.succeeded, false);
+  assertEquals(written[0].data.exitCode, 1);
+  assertEquals(written[0].data.stderr, "source tree missing");
+});
+
+Deno.test("page_new method sanitizes the instance name and quotes args", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "page_new",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "", code: 0 }],
+    () =>
+      behavior.methods.page_new.execute({
+        path: "/blog/hello world",
+        title: "Hello World",
+      }, context),
+  );
+  assertEquals(calls[0].args, [
+    "page",
+    "new",
+    "--source",
+    "root",
+    "--path",
+    "/blog/hello world",
+    "--title",
+    "Hello World",
+  ]);
+  const written = getWrittenResources();
+  assertEquals(written[0].name, "page-blog-hello-world");
+  assertEquals(
+    written[0].data.command,
+    'vados page new --source root --path "/blog/hello world" --title "Hello World"',
+  );
+});
+
+Deno.test("social_add method passes provider+handle and records the run", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "social_add",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "Added social link", code: 0 }],
+    () =>
+      behavior.methods.social_add.execute({
+        provider: "github",
+        handle: "gklijs",
+      }, context),
+  );
+  assertEquals(calls[0].args, [
+    "social",
+    "add",
+    "--source",
+    "root",
+    "--provider",
+    "github",
+    "--handle",
+    "gklijs",
+  ]);
+  const written = getWrittenResources();
+  assertEquals(written[0].name, "social-add");
+  assertEquals(written[0].data.succeeded, true);
+  assertEquals(
+    written[0].data.command,
+    "vados social add --source root --provider github --handle gklijs",
   );
 });
