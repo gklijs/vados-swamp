@@ -12,10 +12,13 @@
  * flags, captures stdout/stderr/exit-code, and writes a structured result
  * resource that downstream workflow steps can query via CEL expressions.
  *
- * Example CEL reference after a `generate` run:
- *   data.latest("result", "generate").attributes.exitCode
- *   data.latest("result", "generate").attributes.stdout
- *   data.latest("result", "generate").attributes.durationMs
+ * Example CEL reference after a `generate` run on a behavior named `my-site`:
+ *   data.latest("my-site", "generate").attributes.succeeded
+ *   data.latest("my-site", "generate").attributes.exitCode
+ *   data.latest("my-site", "generate").attributes.stdout
+ *
+ * Requires vados 0.5.0 or later for the event, agenda, noindex, search,
+ * spare tile, navbar and link-check arguments.
  *
  * @module
  */
@@ -55,11 +58,41 @@ export const VadosResultSchema = z.object({
   ranAt: z.string().describe("ISO timestamp of when the command ran"),
 });
 
-/** Arguments for `check` — nothing beyond the global arguments. */
-export const CheckArgsSchema = z.object({});
+/** Arguments for `check`: optionally also check the links of a site already generated. Needs vados 0.5.0 for `output`. */
+export const CheckArgsSchema = z.object({
+  output: z.string().min(1).optional().describe(
+    "Also check the links of a site already generated in this directory (no network access)",
+  ),
+  external: z.boolean().optional().describe(
+    "With output, also ask other sites whether linked pages exist (only ever warnings)",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.external && args.output === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["external"],
+      message: "external requires output",
+    });
+  }
+});
 
-/** Arguments for `generate` — nothing beyond the global arguments. */
-export const GenerateArgsSchema = z.object({});
+/** Arguments for `generate`: optionally fail on broken links in the generated site. Needs vados 0.5.0 for `checkLinks`. */
+export const GenerateArgsSchema = z.object({
+  checkLinks: z.boolean().optional().describe(
+    "Check the links of the generated site, and fail if any are broken (no network access)",
+  ),
+  external: z.boolean().optional().describe(
+    "With checkLinks, also ask other sites whether linked pages exist (only ever warnings)",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.external && !args.checkLinks) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["external"],
+      message: "external requires checkLinks",
+    });
+  }
+});
 
 /** Arguments for `page_new`: create a page at a path not yet in the source tree. `imageRef` becomes the page's hero image. */
 export const PageNewArgsSchema = z.object({
@@ -82,6 +115,15 @@ export const PageNewArgsSchema = z.object({
   summary: z.string().optional().describe("Optional page summary"),
   order: z.number().int().optional().describe(
     "Optional ordering hint among sibling pages",
+  ),
+  date: z.string().regex(
+    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/,
+    "must be YYYY-MM-DD or YYYY-MM-DDTHH:MM",
+  ).optional().describe(
+    "Publication date, YYYY-MM-DD or YYYY-MM-DDTHH:MM (defaults to today when the parent page orders its children by date)",
+  ),
+  childOrder: z.enum(["order", "date-desc", "date-asc"]).optional().describe(
+    "How the new page orders its own children (e.g. 'date-desc' for a blog)",
   ),
 });
 
@@ -292,6 +334,163 @@ export const LumaEventArgsSchema = z.object({
   buttonLabel: z.string().optional().describe(
     "Text for the register button (defaults to 'Register')",
   ),
+  start: z.string().min(1).optional().describe(
+    "When it starts, with a UTC offset; lists it in agendas and calendars. Needs timeZone (vados 0.5.0)",
+  ),
+  end: z.string().min(1).optional().describe(
+    "When it ends, with a UTC offset. Needs start (vados 0.5.0)",
+  ),
+  timeZone: z.string().min(1).optional().describe(
+    "The IANA zone it happens in (e.g. 'Europe/Amsterdam'). Needs start (vados 0.5.0)",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.start !== undefined && args.timeZone === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["timeZone"],
+      message: "timeZone is required together with start",
+    });
+  }
+  if (
+    args.start === undefined &&
+    (args.end !== undefined || args.timeZone !== undefined)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["start"],
+      message: "start is required together with end or timeZone",
+    });
+  }
+});
+
+/** Fields that select pages for a feed, agenda or search. */
+export const PageSelectionFields = {
+  from: z.array(z.string().min(1)).optional().describe(
+    "Select pages below these paths instead of the default (e.g. ['/blog', '/agenda'])",
+  ),
+  depth: z.number().int().min(0).optional().describe(
+    "How many levels below the selected pages to look",
+  ),
+  includeUnlisted: z.boolean().optional().describe(
+    'Also select pages with "listed": false, which are skipped otherwise',
+  ),
+};
+
+/** Arguments for `page_enable_feed`: publish an Atom feed of a page's dated children. */
+export const PageEnableFeedArgsSchema = z.object({
+  path: z.string().min(1).describe(
+    "The page whose children the feed lists (e.g. '/blog')",
+  ),
+  title: z.string().optional().describe(
+    "Feed title (defaults to the site title plus the page's)",
+  ),
+  limit: z.number().int().min(1).optional().describe(
+    "How many of the newest pages the feed holds (defaults to 20)",
+  ),
+  siteUrl: z.string().min(1).optional().describe(
+    "Where the site is published (e.g. 'https://example.com'), written to main.json. Required when main.json has no siteUrl yet",
+  ),
+  ...PageSelectionFields,
+  summariesOnly: z.boolean().optional().describe(
+    "Entries carry their summary instead of their full content",
+  ),
+});
+
+/** Arguments for `page_set_event`: make a page an event, replacing any event it has as a whole. */
+export const PageSetEventArgsSchema = z.object({
+  path: z.string().min(1).describe(
+    "The event page's path. Keep it when rescheduling or cancelling: it is the event's identity",
+  ),
+  start: z.string().min(1).describe(
+    "Start with the UTC offset timeZone really shows on that date (e.g. '2026-11-05T14:00:00-05:00')",
+  ),
+  timeZone: z.string().min(1).describe(
+    "The IANA zone the event happens in (e.g. 'America/New_York')",
+  ),
+  end: z.string().min(1).optional().describe(
+    "End with the UTC offset timeZone really shows on that date",
+  ),
+  attendance: z.enum(["online", "in-person", "mixed"]).optional().describe(
+    "How people attend; shown as not confirmed when left out",
+  ),
+  status: z.enum(["scheduled", "cancelled", "postponed", "rescheduled"])
+    .optional().describe("The event's status"),
+  organiser: z.string().min(1).optional().describe(
+    "Who organises it; shown as not confirmed when left out",
+  ),
+  venue: z.string().min(1).optional().describe(
+    "Where it happens; shown as not confirmed when left out",
+  ),
+  address: z.string().min(1).optional().describe(
+    "The venue's address; shown as not confirmed when left out",
+  ),
+  cost: z.string().min(1).optional().describe(
+    "What it costs; shown as not confirmed when left out, which never means free",
+  ),
+  registrationUrl: z.string().min(1).optional().describe(
+    "Where to register",
+  ),
+  virtualUrl: z.string().min(1).optional().describe(
+    "Where to attend online; never taken from registrationUrl",
+  ),
+  sequence: z.number().int().min(0).optional().describe(
+    "Override the calendar sequence, which vados otherwise raises when the event changes",
+  ),
+});
+
+/** Arguments for `page_enable_agenda`: list events on a page. */
+export const PageEnableAgendaArgsSchema = z.object({
+  path: z.string().min(1).describe(
+    "The page that shows the agenda (e.g. '/agenda')",
+  ),
+  ...PageSelectionFields,
+});
+
+/** Arguments for `page_set_noindex`: keep a page out of search results and the sitemap, or undo that. */
+export const PageSetNoindexArgsSchema = z.object({
+  path: z.string().min(1).describe(
+    "The page to keep out of search results and the sitemap",
+  ),
+  off: z.boolean().optional().describe(
+    "Let search engines index the page again",
+  ),
+});
+
+/** Arguments for `search_enable`: publish a site search at /search. */
+export const SearchEnableArgsSchema = z.object({
+  ...PageSelectionFields,
+  noMenu: z.boolean().optional().describe(
+    "Leave the search out of the main menu",
+  ),
+});
+
+/** Arguments for `spare_tile_set`: replace the block of links shown in cells child tiles leave over. */
+export const SpareTileSetArgsSchema = z.object({
+  title: z.string().min(1).optional().describe("The block's title"),
+  links: z.array(
+    z.string().regex(/.=./, "must be of the form '/url=Title'"),
+  ).min(1).describe("The links, each as '/url=Title'"),
+});
+
+/** Arguments for `spare_tile_remove` — nothing beyond the global arguments. */
+export const SpareTileRemoveArgsSchema = z.object({});
+
+/** Arguments for `navbar_set`: change the given navbar settings, leaving the others as they are. */
+export const NavbarSetArgsSchema = z.object({
+  theme: z.enum(["light", "dark"]).optional().describe(
+    "What sits on the navbar, for a colour your stylesheet recolours to the opposite brightness",
+  ),
+  dropdownLimit: z.number().int().min(1).optional().describe(
+    "How many children a dropdown lists before a 'more' link",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.theme === undefined && args.dropdownLimit === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["theme"],
+      message: "Give theme, dropdownLimit or both",
+    });
+  }
 });
 
 interface MethodContext {
@@ -321,24 +520,35 @@ function instanceName(prefix: string, value: string): string {
 
 /** Builds the vados subcommand and flags for a `check` run. */
 export function buildCheckArgs(
+  args: z.infer<typeof CheckArgsSchema>,
   opts: { source: string; imgSource: string },
 ): string[] {
-  return ["check", "--source", opts.source, "--img-source", opts.imgSource];
+  const parts = ["check", "--source", opts.source];
+  parts.push("--img-source", opts.imgSource);
+  if (args.output) {
+    parts.push("--output", args.output);
+  }
+  if (args.external) {
+    parts.push("--external");
+  }
+  return parts;
 }
 
 /** Builds the vados subcommand and flags for a `generate` run. */
 export function buildGenerateArgs(
+  args: z.infer<typeof GenerateArgsSchema>,
   opts: { source: string; imgSource: string; destination: string },
 ): string[] {
-  return [
-    "generate",
-    "--source",
-    opts.source,
-    "--img-source",
-    opts.imgSource,
-    "--destination",
-    opts.destination,
-  ];
+  const parts = ["generate", "--source", opts.source];
+  parts.push("--img-source", opts.imgSource);
+  parts.push("--destination", opts.destination);
+  if (args.checkLinks) {
+    parts.push("--check-links");
+  }
+  if (args.external) {
+    parts.push("--external");
+  }
+  return parts;
 }
 
 /** Builds the vados subcommand and flags for a `page new` run. */
@@ -366,6 +576,12 @@ export function buildPageNewArgs(
   }
   if (args.order !== undefined) {
     parts.push("--order", String(args.order));
+  }
+  if (args.date) {
+    parts.push("--date", args.date);
+  }
+  if (args.childOrder) {
+    parts.push("--child-order", args.childOrder);
   }
   return parts;
 }
@@ -514,6 +730,165 @@ export function buildLumaEventArgs(
   if (args.buttonLabel) {
     parts.push("--button-label", args.buttonLabel);
   }
+  if (args.start) {
+    parts.push("--start", args.start);
+  }
+  if (args.end) {
+    parts.push("--end", args.end);
+  }
+  if (args.timeZone) {
+    parts.push("--time-zone", args.timeZone);
+  }
+  return parts;
+}
+
+/** Builds the flags that select pages for a feed, agenda or search. */
+function pageSelectionFlags(
+  args: { from?: string[]; depth?: number; includeUnlisted?: boolean },
+): string[] {
+  const parts: string[] = [];
+  for (const from of args.from ?? []) {
+    parts.push("--from", from);
+  }
+  if (args.depth !== undefined) {
+    parts.push("--depth", String(args.depth));
+  }
+  if (args.includeUnlisted) {
+    parts.push("--include-unlisted");
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `page enable-feed` run. */
+export function buildPageEnableFeedArgs(
+  args: z.infer<typeof PageEnableFeedArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["page", "enable-feed", "--source", opts.source];
+  parts.push("--path", args.path);
+  if (args.title) {
+    parts.push("--title", args.title);
+  }
+  if (args.limit !== undefined) {
+    parts.push("--limit", String(args.limit));
+  }
+  if (args.siteUrl) {
+    parts.push("--site-url", args.siteUrl);
+  }
+  parts.push(...pageSelectionFlags(args));
+  if (args.summariesOnly) {
+    parts.push("--summaries-only");
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `page set-event` run. */
+export function buildPageSetEventArgs(
+  args: z.infer<typeof PageSetEventArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["page", "set-event", "--source", opts.source];
+  parts.push("--path", args.path);
+  parts.push("--start", args.start);
+  parts.push("--time-zone", args.timeZone);
+  const optional: [string, string | undefined][] = [
+    ["--end", args.end],
+    ["--attendance", args.attendance],
+    ["--status", args.status],
+    ["--organiser", args.organiser],
+    ["--venue", args.venue],
+    ["--address", args.address],
+    ["--cost", args.cost],
+    ["--registration-url", args.registrationUrl],
+    ["--virtual-url", args.virtualUrl],
+  ];
+  for (const [flag, value] of optional) {
+    if (value) {
+      parts.push(flag, value);
+    }
+  }
+  if (args.sequence !== undefined) {
+    parts.push("--sequence", String(args.sequence));
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `page enable-agenda` run. */
+export function buildPageEnableAgendaArgs(
+  args: z.infer<typeof PageEnableAgendaArgsSchema>,
+  opts: { source: string },
+): string[] {
+  return [
+    "page",
+    "enable-agenda",
+    "--source",
+    opts.source,
+    "--path",
+    args.path,
+    ...pageSelectionFlags(args),
+  ];
+}
+
+/** Builds the vados subcommand and flags for a `page set-noindex` run. */
+export function buildPageSetNoindexArgs(
+  args: z.infer<typeof PageSetNoindexArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["page", "set-noindex", "--source", opts.source];
+  parts.push("--path", args.path);
+  if (args.off) {
+    parts.push("--off");
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `search enable` run. */
+export function buildSearchEnableArgs(
+  args: z.infer<typeof SearchEnableArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["search", "enable", "--source", opts.source];
+  parts.push(...pageSelectionFlags(args));
+  if (args.noMenu) {
+    parts.push("--no-menu");
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `spare-tile set` run. */
+export function buildSpareTileSetArgs(
+  args: z.infer<typeof SpareTileSetArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["spare-tile", "set", "--source", opts.source];
+  if (args.title) {
+    parts.push("--title", args.title);
+  }
+  for (const link of args.links) {
+    parts.push("--link", link);
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `spare-tile remove` run. */
+export function buildSpareTileRemoveArgs(
+  opts: { source: string },
+): string[] {
+  return ["spare-tile", "remove", "--source", opts.source];
+}
+
+/** Builds the vados subcommand and flags for a `navbar set` run. */
+export function buildNavbarSetArgs(
+  args: z.infer<typeof NavbarSetArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["navbar", "set", "--source", opts.source];
+  if (args.theme) {
+    parts.push("--theme", args.theme);
+  }
+  if (args.dropdownLimit !== undefined) {
+    parts.push("--dropdown-limit", String(args.dropdownLimit));
+  }
   return parts;
 }
 
@@ -585,18 +960,22 @@ async function executeVados(
 
 /** Validates a vados source tree without writing anything. */
 async function doCheck(
-  _args: Record<string, never>,
+  args: z.infer<typeof CheckArgsSchema>,
   ctx: MethodContext,
 ): Promise<Result> {
-  return await executeVados(ctx, buildCheckArgs(ctx.globalArgs), "check");
+  return await executeVados(ctx, buildCheckArgs(args, ctx.globalArgs), "check");
 }
 
 /** Generates a complete site from the vados source tree into the destination. */
 async function doGenerate(
-  _args: Record<string, never>,
+  args: z.infer<typeof GenerateArgsSchema>,
   ctx: MethodContext,
 ): Promise<Result> {
-  return await executeVados(ctx, buildGenerateArgs(ctx.globalArgs), "generate");
+  return await executeVados(
+    ctx,
+    buildGenerateArgs(args, ctx.globalArgs),
+    "generate",
+  );
 }
 
 /** Creates a new page.json for a path not yet in the source tree. */
@@ -707,22 +1086,124 @@ async function doLumaEvent(
   );
 }
 
+/** Publishes an Atom feed of a page's dated children. */
+async function doPageEnableFeed(
+  args: z.infer<typeof PageEnableFeedArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageEnableFeedArgs(args, ctx.globalArgs),
+    instanceName("feed", args.path),
+  );
+}
+
+/** Makes a page an event, replacing any event it has. */
+async function doPageSetEvent(
+  args: z.infer<typeof PageSetEventArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageSetEventArgs(args, ctx.globalArgs),
+    instanceName("event", args.path),
+  );
+}
+
+/** Lists events on a page. */
+async function doPageEnableAgenda(
+  args: z.infer<typeof PageEnableAgendaArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageEnableAgendaArgs(args, ctx.globalArgs),
+    instanceName("agenda", args.path),
+  );
+}
+
+/** Keeps a page out of search results and the sitemap, or undoes that. */
+async function doPageSetNoindex(
+  args: z.infer<typeof PageSetNoindexArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageSetNoindexArgs(args, ctx.globalArgs),
+    instanceName("noindex", args.path),
+  );
+}
+
+/** Publishes a site search at /search. */
+async function doSearchEnable(
+  args: z.infer<typeof SearchEnableArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildSearchEnableArgs(args, ctx.globalArgs),
+    "search-enable",
+  );
+}
+
+/** Replaces the spare tile. */
+async function doSpareTileSet(
+  args: z.infer<typeof SpareTileSetArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildSpareTileSetArgs(args, ctx.globalArgs),
+    "spare-tile-set",
+  );
+}
+
+/** Removes the spare tile. */
+async function doSpareTileRemove(
+  _args: Record<string, never>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildSpareTileRemoveArgs(ctx.globalArgs),
+    "spare-tile-remove",
+  );
+}
+
+/** Changes the given navbar settings. */
+async function doNavbarSet(
+  args: z.infer<typeof NavbarSetArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildNavbarSetArgs(args, ctx.globalArgs),
+    "navbar-set",
+  );
+}
+
 /**
  * Swamp behavior type wrapping the Vados static site generator CLI.
- * Provides typed methods for vados check, generate, page creation, image
- * attachment and registration, social links, menu items, footer, and Luma
- * events. Each method spawns the vados binary, captures output, and writes
+ * Provides typed methods for vados check, generate, page creation, feeds,
+ * events, agendas, noindex, image attachment and registration, social links,
+ * menu items, footer, search, spare tile, navbar, and Luma events. Each method spawns the vados binary, captures output, and writes
  * a structured result resource for downstream workflow steps.
  */
 export const behavior = {
   type: "@gklijs/vados" as const,
-  version: "2026.10.14.10",
+  version: "2026.11.02.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
       toVersion: "2026.10.14.10",
       description:
         "Version bump: fixed vados CLI flag mapping (page_new hero image, luma display values), added page_add_image/social_update/social_remove, stricter argument validation — no global-argument schema changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.11.02.1",
+      description:
+        "Version bump: vados 0.5.0 support — link checks, page_enable_feed, page_set_event, page_enable_agenda, page_set_noindex, search_enable, spare_tile_set/remove, navbar_set, page_new date/childOrder, Luma event times — no global-argument schema changes",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -738,13 +1219,13 @@ export const behavior = {
   methods: {
     check: {
       description:
-        "Run vados check — validate the source and image trees without writing anything",
+        "Run vados check — validate the source and image trees without writing anything, and optionally the links of a site already generated",
       arguments: CheckArgsSchema,
       execute: doCheck,
     },
     generate: {
       description:
-        "Run vados generate — publish a complete site from the source tree into the destination directory",
+        "Run vados generate — publish a complete site from the source tree into the destination directory, optionally failing on broken links",
       arguments: GenerateArgsSchema,
       execute: doGenerate,
     },
@@ -796,9 +1277,55 @@ export const behavior = {
     },
     page_luma_event: {
       description:
-        "Link a Luma event (eventId like 'evt-...') to a page, with display mode and button label",
+        "Link a Luma event (eventId like 'evt-...') to a page, with display mode, button label and optional times for agendas",
       arguments: LumaEventArgsSchema,
       execute: doLumaEvent,
+    },
+    page_enable_feed: {
+      description:
+        "Publish an Atom feed of a page's dated children (siteUrl required when main.json has none)",
+      arguments: PageEnableFeedArgsSchema,
+      execute: doPageEnableFeed,
+    },
+    page_set_event: {
+      description:
+        "Make a page an event, replacing any event it has as a whole. Details left out show as not confirmed; a change raises the calendar sequence (vados 0.5.0)",
+      arguments: PageSetEventArgsSchema,
+      execute: doPageSetEvent,
+    },
+    page_enable_agenda: {
+      description: "List events on a page, soonest first (vados 0.5.0)",
+      arguments: PageEnableAgendaArgsSchema,
+      execute: doPageEnableAgenda,
+    },
+    page_set_noindex: {
+      description:
+        "Keep a page out of search results and the sitemap, or undo that with off (vados 0.5.0)",
+      arguments: PageSetNoindexArgsSchema,
+      execute: doPageSetNoindex,
+    },
+    search_enable: {
+      description:
+        "Publish a site search at /search, with an entry in the main menu unless noMenu is set (vados 0.5.0)",
+      arguments: SearchEnableArgsSchema,
+      execute: doSearchEnable,
+    },
+    spare_tile_set: {
+      description:
+        "Replace the block of links shown in the cells child tiles leave over (vados 0.5.0)",
+      arguments: SpareTileSetArgsSchema,
+      execute: doSpareTileSet,
+    },
+    spare_tile_remove: {
+      description: "Remove the spare tile (vados 0.5.0)",
+      arguments: SpareTileRemoveArgsSchema,
+      execute: doSpareTileRemove,
+    },
+    navbar_set: {
+      description:
+        "Change the navbar theme and dropdown limit, leaving anything not given as it is (vados 0.5.0)",
+      arguments: NavbarSetArgsSchema,
+      execute: doNavbarSet,
     },
   },
 };

@@ -20,21 +20,37 @@ import {
   buildImageAddArgs,
   buildLumaEventArgs,
   buildMenuAddItemArgs,
+  buildNavbarSetArgs,
   buildPageAddImageArgs,
+  buildPageEnableAgendaArgs,
+  buildPageEnableFeedArgs,
   buildPageNewArgs,
+  buildPageSetEventArgs,
+  buildPageSetNoindexArgs,
+  buildSearchEnableArgs,
   buildSocialAddArgs,
   buildSocialRemoveArgs,
   buildSocialUpdateArgs,
+  buildSpareTileRemoveArgs,
+  buildSpareTileSetArgs,
+  CheckArgsSchema,
   FooterSetArgsSchema,
+  GenerateArgsSchema,
   GlobalArgsSchema,
   ImageAddArgsSchema,
   LumaEventArgsSchema,
   MenuAddItemArgsSchema,
+  NavbarSetArgsSchema,
   PageAddImageArgsSchema,
+  PageEnableAgendaArgsSchema,
+  PageEnableFeedArgsSchema,
   PageNewArgsSchema,
+  PageSetEventArgsSchema,
+  SearchEnableArgsSchema,
   SocialAddArgsSchema,
   SocialRemoveArgsSchema,
   SocialUpdateArgsSchema,
+  SpareTileSetArgsSchema,
   VadosResultSchema,
 } from "./vados.ts";
 
@@ -357,7 +373,7 @@ Deno.test("LumaEventArgsSchema accepts all display values", () => {
 });
 
 Deno.test("buildCheckArgs and buildGenerateArgs build correct argument arrays", () => {
-  assertEquals(buildCheckArgs(ROOTS), [
+  assertEquals(buildCheckArgs({}, ROOTS), [
     "check",
     "--source",
     "root",
@@ -365,7 +381,7 @@ Deno.test("buildCheckArgs and buildGenerateArgs build correct argument arrays", 
     "imgroot",
   ]);
   assertEquals(
-    buildGenerateArgs({ ...ROOTS, destination: "public" }),
+    buildGenerateArgs({}, { ...ROOTS, destination: "public" }),
     [
       "generate",
       "--source",
@@ -376,6 +392,342 @@ Deno.test("buildCheckArgs and buildGenerateArgs build correct argument arrays", 
       "public",
     ],
   );
+});
+
+Deno.test("buildCheckArgs and buildGenerateArgs add link-check flags", () => {
+  assertEquals(
+    buildCheckArgs({ output: "public", external: true }, ROOTS),
+    [
+      "check",
+      "--source",
+      "root",
+      "--img-source",
+      "imgroot",
+      "--output",
+      "public",
+      "--external",
+    ],
+  );
+  assertEquals(
+    buildGenerateArgs(
+      { checkLinks: true, external: true },
+      { ...ROOTS, destination: "public" },
+    ),
+    [
+      "generate",
+      "--source",
+      "root",
+      "--img-source",
+      "imgroot",
+      "--destination",
+      "public",
+      "--check-links",
+      "--external",
+    ],
+  );
+});
+
+Deno.test("external requires a link check, as vados does", () => {
+  assertThrows(() => CheckArgsSchema.parse({ external: true }), Error);
+  assertThrows(() => GenerateArgsSchema.parse({ external: true }), Error);
+  CheckArgsSchema.parse({ output: "public", external: true });
+  GenerateArgsSchema.parse({ checkLinks: true, external: true });
+});
+
+Deno.test("PageNewArgsSchema validates date and childOrder", () => {
+  const base = { path: "/blog", title: "Blog" };
+  PageNewArgsSchema.parse({ ...base, date: "2026-11-02" });
+  PageNewArgsSchema.parse({ ...base, date: "2026-11-02T09:30" });
+  assertThrows(
+    () => PageNewArgsSchema.parse({ ...base, date: "2 November" }),
+    Error,
+  );
+  assertThrows(
+    () => PageNewArgsSchema.parse({ ...base, childOrder: "dateDesc" }),
+    Error,
+  );
+});
+
+Deno.test("buildPageNewArgs passes date and childOrder", () => {
+  const args = buildPageNewArgs(
+    {
+      path: "/blog",
+      title: "Blog",
+      date: "2026-11-02",
+      childOrder: "date-desc",
+    },
+    ROOTS,
+  );
+  assertEquals(args.slice(-4), [
+    "--date",
+    "2026-11-02",
+    "--child-order",
+    "date-desc",
+  ]);
+});
+
+Deno.test("buildPageEnableFeedArgs repeats from and maps every flag", () => {
+  const parsed = PageEnableFeedArgsSchema.parse({
+    path: "/blog",
+    title: "News",
+    limit: 10,
+    siteUrl: "https://example.com",
+    from: ["/a", "/b"],
+    depth: 0,
+    includeUnlisted: true,
+    summariesOnly: true,
+  });
+  assertEquals(buildPageEnableFeedArgs(parsed, ROOTS), [
+    "page",
+    "enable-feed",
+    "--source",
+    "root",
+    "--path",
+    "/blog",
+    "--title",
+    "News",
+    "--limit",
+    "10",
+    "--site-url",
+    "https://example.com",
+    "--from",
+    "/a",
+    "--from",
+    "/b",
+    "--depth",
+    "0",
+    "--include-unlisted",
+    "--summaries-only",
+  ]);
+  assertThrows(
+    () => PageEnableFeedArgsSchema.parse({ path: "/blog", limit: 0 }),
+    Error,
+  );
+});
+
+Deno.test("PageSetEventArgsSchema requires path, start and timeZone", () => {
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({
+        path: "/jam",
+        start: "2026-11-05T14:00:00+01:00",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({
+        path: "/jam",
+        timeZone: "Europe/Amsterdam",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({
+        path: "/jam",
+        start: "2026-11-05T14:00:00+01:00",
+        timeZone: "Europe/Amsterdam",
+        attendance: "inPerson",
+      }),
+    Error,
+  );
+});
+
+Deno.test("buildPageSetEventArgs leaves out details that aren't given", () => {
+  assertEquals(
+    buildPageSetEventArgs({
+      path: "/jam",
+      start: "2026-11-05T14:00:00+01:00",
+      timeZone: "Europe/Amsterdam",
+    }, ROOTS),
+    [
+      "page",
+      "set-event",
+      "--source",
+      "root",
+      "--path",
+      "/jam",
+      "--start",
+      "2026-11-05T14:00:00+01:00",
+      "--time-zone",
+      "Europe/Amsterdam",
+    ],
+  );
+});
+
+Deno.test("buildPageSetEventArgs maps every detail", () => {
+  assertEquals(
+    buildPageSetEventArgs({
+      path: "/jam",
+      start: "2026-11-05T14:00:00+01:00",
+      timeZone: "Europe/Amsterdam",
+      end: "2026-11-05T15:00:00+01:00",
+      attendance: "in-person",
+      status: "rescheduled",
+      organiser: "Group",
+      venue: "Hall",
+      address: "Street 1",
+      cost: "5 euro",
+      registrationUrl: "https://example.com/register",
+      virtualUrl: "https://example.com/live",
+      sequence: 0,
+    }, ROOTS).slice(10),
+    [
+      "--end",
+      "2026-11-05T15:00:00+01:00",
+      "--attendance",
+      "in-person",
+      "--status",
+      "rescheduled",
+      "--organiser",
+      "Group",
+      "--venue",
+      "Hall",
+      "--address",
+      "Street 1",
+      "--cost",
+      "5 euro",
+      "--registration-url",
+      "https://example.com/register",
+      "--virtual-url",
+      "https://example.com/live",
+      "--sequence",
+      "0",
+    ],
+  );
+});
+
+Deno.test("buildPageEnableAgendaArgs selects pages", () => {
+  const parsed = PageEnableAgendaArgsSchema.parse({
+    path: "/agenda",
+    from: ["/events"],
+    depth: 1,
+    includeUnlisted: true,
+  });
+  assertEquals(buildPageEnableAgendaArgs(parsed, ROOTS), [
+    "page",
+    "enable-agenda",
+    "--source",
+    "root",
+    "--path",
+    "/agenda",
+    "--from",
+    "/events",
+    "--depth",
+    "1",
+    "--include-unlisted",
+  ]);
+});
+
+Deno.test("buildPageSetNoindexArgs passes off only when set", () => {
+  const base = [
+    "page",
+    "set-noindex",
+    "--source",
+    "root",
+    "--path",
+    "/thanks",
+  ];
+  assertEquals(buildPageSetNoindexArgs({ path: "/thanks" }, ROOTS), base);
+  assertEquals(
+    buildPageSetNoindexArgs({ path: "/thanks", off: true }, ROOTS),
+    [...base, "--off"],
+  );
+});
+
+Deno.test("buildSearchEnableArgs needs no arguments and maps all of them", () => {
+  assertEquals(buildSearchEnableArgs(SearchEnableArgsSchema.parse({}), ROOTS), [
+    "search",
+    "enable",
+    "--source",
+    "root",
+  ]);
+  assertEquals(
+    buildSearchEnableArgs(
+      { from: ["/blog"], depth: 2, includeUnlisted: true, noMenu: true },
+      ROOTS,
+    ).slice(4),
+    ["--from", "/blog", "--depth", "2", "--include-unlisted", "--no-menu"],
+  );
+});
+
+Deno.test("SpareTileSetArgsSchema needs links of the form /url=Title", () => {
+  assertThrows(() => SpareTileSetArgsSchema.parse({ links: [] }), Error);
+  assertThrows(
+    () => SpareTileSetArgsSchema.parse({ links: ["/topics"] }),
+    Error,
+  );
+});
+
+Deno.test("buildSpareTileSetArgs repeats link; remove takes only the source", () => {
+  assertEquals(
+    buildSpareTileSetArgs(
+      { title: "More", links: ["/topics=All topics", "/feed.xml=Subscribe"] },
+      ROOTS,
+    ),
+    [
+      "spare-tile",
+      "set",
+      "--source",
+      "root",
+      "--title",
+      "More",
+      "--link",
+      "/topics=All topics",
+      "--link",
+      "/feed.xml=Subscribe",
+    ],
+  );
+  assertEquals(buildSpareTileRemoveArgs(ROOTS), [
+    "spare-tile",
+    "remove",
+    "--source",
+    "root",
+  ]);
+});
+
+Deno.test("NavbarSetArgsSchema needs a setting to change", () => {
+  assertThrows(() => NavbarSetArgsSchema.parse({}), Error);
+  assertThrows(() => NavbarSetArgsSchema.parse({ dropdownLimit: 0 }), Error);
+  assertEquals(
+    buildNavbarSetArgs({ theme: "dark", dropdownLimit: 8 }, ROOTS),
+    [
+      "navbar",
+      "set",
+      "--source",
+      "root",
+      "--theme",
+      "dark",
+      "--dropdown-limit",
+      "8",
+    ],
+  );
+});
+
+Deno.test("LumaEventArgsSchema ties start and timeZone together", () => {
+  const base = { path: "/events", eventId: "evt-a", title: "A" };
+  const start = "2026-11-05T14:00:00+01:00";
+  assertThrows(() => LumaEventArgsSchema.parse({ ...base, start }), Error);
+  assertThrows(
+    () => LumaEventArgsSchema.parse({ ...base, timeZone: "Europe/Amsterdam" }),
+    Error,
+  );
+  assertThrows(() => LumaEventArgsSchema.parse({ ...base, end: start }), Error);
+  const parsed = LumaEventArgsSchema.parse({
+    ...base,
+    start,
+    end: "2026-11-05T15:00:00+01:00",
+    timeZone: "Europe/Amsterdam",
+  });
+  assertEquals(buildLumaEventArgs(parsed, ROOTS).slice(-6), [
+    "--start",
+    start,
+    "--end",
+    "2026-11-05T15:00:00+01:00",
+    "--time-zone",
+    "Europe/Amsterdam",
+  ]);
 });
 
 Deno.test("buildPageNewArgs builds correct argument array", () => {
@@ -842,4 +1194,77 @@ Deno.test("social_add method passes provider+handle and records the run", async 
     written[0].data.command,
     "vados social add --source root --provider github --handle gklijs",
   );
+});
+
+Deno.test("new methods name their result after their target", async () => {
+  const cases = [
+    {
+      method: behavior.methods.page_set_event,
+      args: {
+        path: "/agenda/jam",
+        start: "2026-11-05T14:00:00+01:00",
+        timeZone: "Europe/Amsterdam",
+      },
+      name: "event-agenda-jam",
+    },
+    {
+      method: behavior.methods.page_enable_feed,
+      args: { path: "/blog" },
+      name: "feed-blog",
+    },
+    {
+      method: behavior.methods.page_enable_agenda,
+      args: { path: "/agenda" },
+      name: "agenda-agenda",
+    },
+    {
+      method: behavior.methods.page_set_noindex,
+      args: { path: "/thanks" },
+      name: "noindex-thanks",
+    },
+    { method: behavior.methods.search_enable, args: {}, name: "search-enable" },
+    {
+      method: behavior.methods.spare_tile_set,
+      args: { links: ["/a=A"] },
+      name: "spare-tile-set",
+    },
+    {
+      method: behavior.methods.spare_tile_remove,
+      args: {},
+      name: "spare-tile-remove",
+    },
+    {
+      method: behavior.methods.navbar_set,
+      args: { theme: "dark" },
+      name: "navbar-set",
+    },
+  ];
+  for (const { method, args, name } of cases) {
+    const { context, getWrittenResources } = contextFor({
+      globalArgs: GLOBAL_ARGS,
+    });
+    await withMockedCommand(
+      [{ stdout: "", code: 0 }],
+      // deno-lint-ignore no-explicit-any
+      () => (method.execute as any)(method.arguments.parse(args), context),
+    );
+    assertEquals(getWrittenResources()[0].name, name);
+  }
+});
+
+Deno.test("generate with checkLinks records broken links as a failed run", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "generate",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "", stderr: "broken link", code: 1 }],
+    () => behavior.methods.generate.execute({ checkLinks: true }, context),
+  );
+  assertEquals(calls[0].args.at(-1), "--check-links");
+  assertEquals(getWrittenResources()[0].data.succeeded, false);
+});
+
+Deno.test("the last upgrade reaches the behavior's version", () => {
+  assertEquals(behavior.upgrades.at(-1)?.toVersion, behavior.version);
 });
