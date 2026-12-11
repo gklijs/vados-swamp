@@ -7,7 +7,12 @@
  *
  * @module
  */
-import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.6";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "jsr:@std/assert@1.0.6";
 import {
   createModelTestContext,
   withMockedCommand,
@@ -15,11 +20,15 @@ import {
 import {
   behavior,
   buildCheckArgs,
+  buildContactDisableArgs,
+  buildContactEnableArgs,
   buildFooterSetArgs,
   buildGenerateArgs,
   buildImageAddArgs,
   buildLumaEventArgs,
   buildMenuAddItemArgs,
+  buildMenuRemoveItemArgs,
+  buildMenuUpdateItemArgs,
   buildNavbarSetArgs,
   buildPageAddImageArgs,
   buildPageEnableAgendaArgs,
@@ -34,12 +43,15 @@ import {
   buildSpareTileRemoveArgs,
   buildSpareTileSetArgs,
   CheckArgsSchema,
+  ContactEnableArgsSchema,
   FooterSetArgsSchema,
   GenerateArgsSchema,
   GlobalArgsSchema,
   ImageAddArgsSchema,
   LumaEventArgsSchema,
   MenuAddItemArgsSchema,
+  MenuRemoveItemArgsSchema,
+  MenuUpdateItemArgsSchema,
   NavbarSetArgsSchema,
   PageAddImageArgsSchema,
   PageEnableAgendaArgsSchema,
@@ -51,6 +63,7 @@ import {
   SocialRemoveArgsSchema,
   SocialUpdateArgsSchema,
   SpareTileSetArgsSchema,
+  TIMEOUT_EXIT_CODE,
   VadosResultSchema,
 } from "./vados.ts";
 
@@ -1238,6 +1251,26 @@ Deno.test("new methods name their result after their target", async () => {
       args: { theme: "dark" },
       name: "navbar-set",
     },
+    {
+      method: behavior.methods.menu_update_item,
+      args: { match: "/blog", title: "Posts" },
+      name: "menu-update-blog",
+    },
+    {
+      method: behavior.methods.menu_remove_item,
+      args: { match: "/blog" },
+      name: "menu-remove-blog",
+    },
+    {
+      method: behavior.methods.contact_enable,
+      args: { backend: "netlify" },
+      name: "contact-enable",
+    },
+    {
+      method: behavior.methods.contact_disable,
+      args: {},
+      name: "contact-disable",
+    },
   ];
   for (const { method, args, name } of cases) {
     const { context, getWrittenResources } = contextFor({
@@ -1267,4 +1300,345 @@ Deno.test("generate with checkLinks records broken links as a failed run", async
 
 Deno.test("the last upgrade reaches the behavior's version", () => {
   assertEquals(behavior.upgrades.at(-1)?.toVersion, behavior.version);
+});
+
+Deno.test("GlobalArgsSchema allows a timeout up to 600000 ms", () => {
+  assertEquals(GlobalArgsSchema.parse({ timeout: 600000 }).timeout, 600000);
+  assertThrows(() => GlobalArgsSchema.parse({ timeout: 600001 }), Error);
+});
+
+Deno.test("buildGenerateArgs passes jobs, which must be at least 1", () => {
+  assertEquals(
+    buildGenerateArgs(GenerateArgsSchema.parse({ jobs: 2 }), {
+      ...ROOTS,
+      destination: "public",
+    }),
+    [
+      "generate",
+      "--source",
+      "root",
+      "--img-source",
+      "imgroot",
+      "--destination",
+      "public",
+      "--jobs",
+      "2",
+    ],
+  );
+  assertThrows(() => GenerateArgsSchema.parse({ jobs: 0 }), Error);
+});
+
+Deno.test("SocialAddArgsSchema knows every provider vados recognizes", () => {
+  for (const provider of ["bluesky", "mastodon", "email", "codeberg"]) {
+    SocialAddArgsSchema.parse({ provider, handle: "someone" });
+  }
+  assertThrows(
+    () => SocialAddArgsSchema.parse({ provider: "myspace", handle: "x" }),
+    Error,
+  );
+});
+
+Deno.test("SocialAddArgsSchema accepts a site page or mailto as url", () => {
+  const args = SocialAddArgsSchema.parse({
+    url: "/contact",
+    icon: "email",
+    brandColor: "#ffffff",
+    label: "Contact",
+  });
+  assertEquals(buildSocialAddArgs(args, ROOTS), [
+    "social",
+    "add",
+    "--source",
+    "root",
+    "--url",
+    "/contact",
+    "--icon",
+    "email",
+    "--brand-color",
+    "#ffffff",
+    "--label",
+    "Contact",
+  ]);
+  SocialAddArgsSchema.parse({ url: "mailto:me@example.org" });
+  assertThrows(() => SocialAddArgsSchema.parse({ url: "//evil" }), Error);
+  assertThrows(() => SocialAddArgsSchema.parse({ url: "contact" }), Error);
+});
+
+Deno.test("MenuUpdateItemArgsSchema needs a change and no conflicting clears", () => {
+  assertThrows(() => MenuUpdateItemArgsSchema.parse({ match: "/blog" }), Error);
+  assertThrows(
+    () =>
+      MenuUpdateItemArgsSchema.parse({
+        match: "/blog",
+        title: "Blog",
+        clearTitle: true,
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      MenuUpdateItemArgsSchema.parse({
+        match: "/blog",
+        icon: "rss",
+        clearIcon: true,
+      }),
+    Error,
+  );
+  MenuUpdateItemArgsSchema.parse({ match: "/blog", position: 0 });
+  MenuUpdateItemArgsSchema.parse({ match: "/blog", clearIcon: true });
+});
+
+Deno.test("buildMenuUpdateItemArgs and buildMenuRemoveItemArgs map every flag", () => {
+  assertEquals(
+    buildMenuUpdateItemArgs(
+      MenuUpdateItemArgsSchema.parse({
+        match: "blog",
+        index: 1,
+        url: "/posts",
+        icon: "rss",
+        clearTitle: true,
+        position: 0,
+      }),
+      ROOTS,
+    ),
+    [
+      "menu",
+      "update-item",
+      "--source",
+      "root",
+      "--match",
+      "blog",
+      "--index",
+      "1",
+      "--url",
+      "/posts",
+      "--icon",
+      "rss",
+      "--clear-title",
+      "--position",
+      "0",
+    ],
+  );
+  assertEquals(
+    buildMenuUpdateItemArgs(
+      MenuUpdateItemArgsSchema.parse({
+        match: "blog",
+        title: "Posts",
+        clearIcon: true,
+      }),
+      ROOTS,
+    ),
+    [
+      "menu",
+      "update-item",
+      "--source",
+      "root",
+      "--match",
+      "blog",
+      "--title",
+      "Posts",
+      "--clear-icon",
+    ],
+  );
+  assertEquals(
+    buildMenuRemoveItemArgs(
+      MenuRemoveItemArgsSchema.parse({ match: "blog", index: 0 }),
+      ROOTS,
+    ),
+    [
+      "menu",
+      "remove-item",
+      "--source",
+      "root",
+      "--match",
+      "blog",
+      "--index",
+      "0",
+    ],
+  );
+  assertThrows(() => MenuRemoveItemArgsSchema.parse({}), Error);
+  assertThrows(
+    () => MenuRemoveItemArgsSchema.parse({ match: "blog", index: -1 }),
+    Error,
+  );
+});
+
+Deno.test("ContactEnableArgsSchema checks fields and backend-only settings", () => {
+  ContactEnableArgsSchema.parse({});
+  ContactEnableArgsSchema.parse({ fields: ["firstName", "email", "message"] });
+  assertThrows(
+    () => ContactEnableArgsSchema.parse({ fields: ["address"] }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      ContactEnableArgsSchema.parse({
+        backend: "netlify",
+        turnstileSiteKey: "key",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      ContactEnableArgsSchema.parse({
+        backend: "netlify",
+        endpoint: "https://forms.example",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      ContactEnableArgsSchema.parse({
+        backend: "custom",
+        endpoint: "http://forms.example",
+      }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      ContactEnableArgsSchema.parse({
+        backend: "custom",
+        endpoint: "https://forms.example",
+        hiddenFields: ["no-equals"],
+      }),
+    Error,
+  );
+  ContactEnableArgsSchema.parse({
+    backend: "cloudflare",
+    endpoint: "/api/form",
+  });
+});
+
+Deno.test("buildContactEnableArgs repeats fields and hidden fields", () => {
+  assertEquals(
+    buildContactEnableArgs(
+      ContactEnableArgsSchema.parse({
+        backend: "custom",
+        page: "/talk",
+        fields: ["name", "email", "subject", "message"],
+        successPage: "/talk/thanks",
+        noMenu: true,
+        endpoint: "https://forms.example/f/abc",
+        honeypotField: "_gotcha",
+        hiddenFields: ["_next=https://example.com/talk/thanks", "_lang=en"],
+      }),
+      ROOTS,
+    ),
+    [
+      "contact",
+      "enable",
+      "--source",
+      "root",
+      "--backend",
+      "custom",
+      "--page",
+      "/talk",
+      "--success-page",
+      "/talk/thanks",
+      "--endpoint",
+      "https://forms.example/f/abc",
+      "--honeypot-field",
+      "_gotcha",
+      "--field",
+      "name",
+      "--field",
+      "email",
+      "--field",
+      "subject",
+      "--field",
+      "message",
+      "--hidden-field",
+      "_next=https://example.com/talk/thanks",
+      "--hidden-field",
+      "_lang=en",
+      "--no-menu",
+    ],
+  );
+  assertEquals(
+    buildContactEnableArgs(
+      ContactEnableArgsSchema.parse({
+        backend: "cloudflare",
+        turnstileSiteKey: "0x4AAA",
+      }),
+      ROOTS,
+    ),
+    [
+      "contact",
+      "enable",
+      "--source",
+      "root",
+      "--backend",
+      "cloudflare",
+      "--turnstile-site-key",
+      "0x4AAA",
+    ],
+  );
+  assertEquals(buildContactDisableArgs(ROOTS), [
+    "contact",
+    "disable",
+    "--source",
+    "root",
+  ]);
+});
+
+/** Runs `fn` with `Deno.Command` replaced by one whose `output()` rejects as `fail` decides. */
+async function withFailingCommand<T>(
+  fail: (options: { signal?: AbortSignal }) => Promise<never>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const original = Deno.Command;
+  Object.defineProperty(Deno, "Command", {
+    configurable: true,
+    writable: true,
+    value: class {
+      #options: { signal?: AbortSignal };
+      constructor(_command: string, options: { signal?: AbortSignal }) {
+        this.#options = options;
+      }
+      output() {
+        return fail(this.#options);
+      }
+    },
+  });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(Deno, "Command", {
+      configurable: true,
+      writable: true,
+      value: original,
+    });
+  }
+}
+
+Deno.test("a missing vados binary fails the method instead of recording a result", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: { ...GLOBAL_ARGS, vadosBin: "/nowhere/vados" },
+    methodName: "check",
+  });
+  const error = await withFailingCommand(
+    () => Promise.reject(new Deno.errors.NotFound("No such file")),
+    () =>
+      assertRejects(() => behavior.methods.check.execute({}, context), Error),
+  );
+  assertStringIncludes(error.message, "'/nowhere/vados' was not found");
+  assertEquals(getWrittenResources().length, 0);
+});
+
+Deno.test("a timed-out run is recorded as failed with exit code 124", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: { ...GLOBAL_ARGS, timeout: 1000 },
+    methodName: "generate",
+  });
+  await withFailingCommand(
+    ({ signal }) =>
+      new Promise<never>((_, reject) =>
+        signal!.addEventListener("abort", () => reject(signal!.reason))
+      ),
+    () => behavior.methods.generate.execute({}, context),
+  );
+  const data = getWrittenResources()[0].data;
+  assertEquals(data.succeeded, false);
+  assertEquals(data.exitCode, TIMEOUT_EXIT_CODE);
+  assertStringIncludes(String(data.stderr), "1000 ms timeout");
 });

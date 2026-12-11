@@ -18,7 +18,9 @@
  *   data.latest("my-site", "generate").attributes.stdout
  *
  * Requires vados 0.5.0 or later for the event, agenda, noindex, search,
- * spare tile, navbar and link-check arguments.
+ * spare tile, navbar and link-check arguments, vados 0.6.0 for `jobs`,
+ * menu_update_item, menu_remove_item and the newer social providers, and
+ * vados 0.7.0 for the contact form and social links to the site's own pages.
  *
  * @module
  */
@@ -38,8 +40,8 @@ export const GlobalArgsSchema = z.object({
   destination: z.string().default("public").describe(
     "Path to the output directory (used by generate)",
   ),
-  timeout: z.number().int().min(1000).max(120000).default(60000).describe(
-    "Command execution timeout in milliseconds",
+  timeout: z.number().int().min(1000).max(600000).default(60000).describe(
+    "Command execution timeout in milliseconds (at most 600000, for a first generate of an image-heavy site)",
   ),
 });
 
@@ -48,7 +50,9 @@ export const VadosResultSchema = z.object({
   command: z.string().describe(
     "The full vados subcommand that was executed",
   ),
-  exitCode: z.number().describe("Process exit code (0 = success)"),
+  exitCode: z.number().describe(
+    "Process exit code (0 = success, 124 = stopped by the timeout)",
+  ),
   stdout: z.string().describe("Standard output from vados"),
   stderr: z.string().describe("Standard error from vados"),
   durationMs: z.number().describe("Wall-clock execution time in milliseconds"),
@@ -76,8 +80,11 @@ export const CheckArgsSchema = z.object({
   }
 });
 
-/** Arguments for `generate`: optionally fail on broken links in the generated site. Needs vados 0.5.0 for `checkLinks`. */
+/** Arguments for `generate`: optionally fail on broken links in the generated site. Needs vados 0.5.0 for `checkLinks`, 0.6.0 for `jobs`. */
 export const GenerateArgsSchema = z.object({
+  jobs: z.number().int().min(1).optional().describe(
+    "Maximum generation workers (defaults to the available CPUs); 1 for serial work (vados 0.6.0)",
+  ),
   checkLinks: z.boolean().optional().describe(
     "Check the links of the generated site, and fail if any are broken (no network access)",
   ),
@@ -198,20 +205,55 @@ export const ImageAddArgsSchema = z.object({
   ),
 });
 
+/** Providers vados recognizes from `--provider` (vados 0.6.0 added everything after twitter). */
+export const SOCIAL_PROVIDERS = [
+  "github",
+  "linkedin",
+  "facebook",
+  "youtube",
+  "twitter",
+  "bluesky",
+  "instagram",
+  "threads",
+  "tiktok",
+  "twitch",
+  "discord",
+  "reddit",
+  "gitlab",
+  "codeberg",
+  "stackoverflow",
+  "medium",
+  "spotify",
+  "soundcloud",
+  "vimeo",
+  "pinterest",
+  "telegram",
+  "whatsapp",
+  "signal",
+  "email",
+  "mastodon",
+] as const;
+
+/** A social link's target: a full URL with a scheme, or a page of the site itself such as '/contact' (vados 0.7.0). */
+const socialUrl = z.string().refine(
+  (value) => /^\/[^/]/.test(value) || value === "/" || URL.canParse(value),
+  "must be a full URL (e.g. 'https://...' or 'mailto:...') or a site page starting with '/'",
+);
+
 /** Fields that name a social link: provider+handle for recognized providers, or url for anything else. */
 export const SocialLinkFields = {
-  provider: z.string().optional().describe(
-    "Social provider name for recognized providers (github, linkedin, facebook, youtube, twitter)",
+  provider: z.enum(SOCIAL_PROVIDERS).optional().describe(
+    "A provider vados recognizes, used with handle (mastodon takes 'user@instance', email an address)",
   ),
   handle: z.string().optional().describe(
-    "Username/handle on the provider (used with --provider)",
+    "Username/handle on the provider (used with provider)",
   ),
-  url: z.url().optional().describe(
-    "Full URL for an unrecognized provider (use with --icon, --brand-color, --label)",
+  url: socialUrl.optional().describe(
+    "Full URL for an unrecognized provider, or a page of the site itself such as '/contact' (vados 0.7.0); use with icon, brandColor and label",
   ),
   icon: z.string().optional().describe("Icon name for unrecognized providers"),
   brandColor: z.string().optional().describe(
-    "Hex color for unrecognized providers",
+    "Hex color for unrecognized providers (e.g. '#ffffff')",
   ),
   label: z.string().optional().describe("Accessible label for the social link"),
 };
@@ -306,6 +348,67 @@ export const MenuAddItemArgsSchema = z.object({
     });
   }
 });
+
+/** Fields that select one main-menu entry by a substring of its URL. */
+const MenuMatchFields = {
+  match: z.string().min(1).describe(
+    "Substring of the menu entry's URL to match",
+  ),
+  index: z.number().int().min(0).optional().describe(
+    "Zero-based index among the matching entries, when more than one matches",
+  ),
+};
+
+/** Arguments for `menu_update_item`: change the given fields of a main-menu entry, keeping the others. Needs vados 0.6.0. */
+export const MenuUpdateItemArgsSchema = z.object({
+  ...MenuMatchFields,
+  url: z.string().min(1).optional().describe("The entry's new URL"),
+  title: z.string().min(1).optional().describe("The entry's new title"),
+  icon: z.string().min(1).optional().describe(
+    "The entry's new icon (Material Design Icons name)",
+  ),
+  clearTitle: z.boolean().optional().describe(
+    "Remove the title, so the entry shows its page's own title (internal URLs only)",
+  ),
+  clearIcon: z.boolean().optional().describe("Remove the icon"),
+  position: z.number().int().min(0).optional().describe(
+    "Zero-based position the entry moves to in the full main menu",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.title !== undefined && args.clearTitle) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["clearTitle"],
+      message: "Give title or clearTitle, not both",
+    });
+  }
+  if (args.icon !== undefined && args.clearIcon) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["clearIcon"],
+      message: "Give icon or clearIcon, not both",
+    });
+  }
+  const changes = [
+    args.url,
+    args.title,
+    args.icon,
+    args.clearTitle || undefined,
+    args.clearIcon || undefined,
+    args.position,
+  ];
+  if (changes.every((change) => change === undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["url"],
+      message:
+        "Give something to change: url, title, icon, clearTitle, clearIcon or position",
+    });
+  }
+});
+
+/** Arguments for `menu_remove_item`: remove a main-menu entry. Needs vados 0.6.0. */
+export const MenuRemoveItemArgsSchema = z.object({ ...MenuMatchFields });
 
 /** Arguments for `footer_set`: replace the site-wide footer content reference. */
 export const FooterSetArgsSchema = z.object({
@@ -493,6 +596,85 @@ export const NavbarSetArgsSchema = z.object({
   }
 });
 
+/** Fields a contact form can ask for, in the order given. */
+export const CONTACT_FIELDS = [
+  "name",
+  "firstName",
+  "lastName",
+  "email",
+  "phone",
+  "subject",
+  "message",
+] as const;
+
+/** Arguments for `contact_enable`: publish a contact form, or change one. Settings left out stay as they are. Needs vados 0.7.0. */
+export const ContactEnableArgsSchema = z.object({
+  backend: z.enum(["netlify", "cloudflare", "custom"]).optional().describe(
+    "Where submissions go. Needed the first time; left out, the current backend stays",
+  ),
+  page: z.string().min(1).optional().describe(
+    "The page showing the form (defaults to '/contact')",
+  ),
+  fields: z.array(z.enum(CONTACT_FIELDS)).min(1).optional().describe(
+    "The form's fields, in order (defaults to name, email and message)",
+  ),
+  successPage: z.string().min(1).optional().describe(
+    "The page visitors see after sending",
+  ),
+  noMenu: z.boolean().optional().describe(
+    "Leave the form's page out of the main menu",
+  ),
+  name: z.string().min(1).optional().describe(
+    "netlify: the form's name in Netlify's dashboard",
+  ),
+  endpoint: z.string().min(1).optional().describe(
+    "custom: the form service's https:// address (required for custom). cloudflare: the path the Worker answers (defaults to '/api/contact')",
+  ),
+  honeypotField: z.string().min(1).optional().describe(
+    "custom: the hidden spam-trap field the form service expects",
+  ),
+  hiddenFields: z.array(
+    z.string().regex(/^[^=]+=/, "must be of the form 'name=value'"),
+  ).optional().describe(
+    "custom: hidden fields, each as 'name=value' (e.g. '_next=https://example.com/contact/thanks')",
+  ),
+  turnstileSiteKey: z.string().min(1).optional().describe(
+    "cloudflare: the site key of your Turnstile widget",
+  ),
+}).superRefine((args, ctx) => {
+  if (args.backend === undefined) {
+    return;
+  }
+  const onlyFor: [keyof typeof args, string[]][] = [
+    ["name", ["netlify"]],
+    ["endpoint", ["custom", "cloudflare"]],
+    ["honeypotField", ["custom"]],
+    ["hiddenFields", ["custom"]],
+    ["turnstileSiteKey", ["cloudflare"]],
+  ];
+  for (const [field, backends] of onlyFor) {
+    if (args[field] !== undefined && !backends.includes(args.backend)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [field],
+        message: `${field} is only for ${backends.join(" and ")}`,
+      });
+    }
+  }
+  if (args.backend === "custom" && args.endpoint !== undefined) {
+    if (!args.endpoint.startsWith("https://")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["endpoint"],
+        message: "a custom endpoint must be a full https:// address",
+      });
+    }
+  }
+});
+
+/** Arguments for `contact_disable` — nothing beyond the global arguments. */
+export const ContactDisableArgsSchema = z.object({});
+
 interface MethodContext {
   globalArgs: z.infer<typeof GlobalArgsSchema>;
   logger: { info: (msg: string, props?: Record<string, unknown>) => void };
@@ -506,6 +688,9 @@ interface MethodContext {
 type Result = {
   dataHandles: { spec: string; instance: string; name: string }[];
 };
+
+/** Exit code recorded when vados is stopped by the timeout, as GNU `timeout` reports it. */
+export const TIMEOUT_EXIT_CODE = 124;
 
 /** Quotes an argument for the human-readable command record when it contains spaces or quotes. */
 function quoteCommandArg(arg: string): string {
@@ -542,6 +727,9 @@ export function buildGenerateArgs(
   const parts = ["generate", "--source", opts.source];
   parts.push("--img-source", opts.imgSource);
   parts.push("--destination", opts.destination);
+  if (args.jobs !== undefined) {
+    parts.push("--jobs", String(args.jobs));
+  }
   if (args.checkLinks) {
     parts.push("--check-links");
   }
@@ -705,6 +893,50 @@ export function buildMenuAddItemArgs(
   }
   if (args.icon) {
     parts.push("--icon", args.icon);
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `menu update-item` run. */
+export function buildMenuUpdateItemArgs(
+  args: z.infer<typeof MenuUpdateItemArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts: string[] = ["menu", "update-item", "--source", opts.source];
+  parts.push("--match", args.match);
+  if (args.index !== undefined) {
+    parts.push("--index", String(args.index));
+  }
+  if (args.url) {
+    parts.push("--url", args.url);
+  }
+  if (args.title) {
+    parts.push("--title", args.title);
+  }
+  if (args.icon) {
+    parts.push("--icon", args.icon);
+  }
+  if (args.clearTitle) {
+    parts.push("--clear-title");
+  }
+  if (args.clearIcon) {
+    parts.push("--clear-icon");
+  }
+  if (args.position !== undefined) {
+    parts.push("--position", String(args.position));
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `menu remove-item` run. */
+export function buildMenuRemoveItemArgs(
+  args: z.infer<typeof MenuRemoveItemArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts: string[] = ["menu", "remove-item", "--source", opts.source];
+  parts.push("--match", args.match);
+  if (args.index !== undefined) {
+    parts.push("--index", String(args.index));
   }
   return parts;
 }
@@ -892,6 +1124,45 @@ export function buildNavbarSetArgs(
   return parts;
 }
 
+/** Builds the vados subcommand and flags for a `contact enable` run. */
+export function buildContactEnableArgs(
+  args: z.infer<typeof ContactEnableArgsSchema>,
+  opts: { source: string },
+): string[] {
+  const parts = ["contact", "enable", "--source", opts.source];
+  const single: [string, string | undefined][] = [
+    ["--backend", args.backend],
+    ["--page", args.page],
+    ["--success-page", args.successPage],
+    ["--name", args.name],
+    ["--endpoint", args.endpoint],
+    ["--honeypot-field", args.honeypotField],
+    ["--turnstile-site-key", args.turnstileSiteKey],
+  ];
+  for (const [flag, value] of single) {
+    if (value) {
+      parts.push(flag, value);
+    }
+  }
+  for (const field of args.fields ?? []) {
+    parts.push("--field", field);
+  }
+  for (const hidden of args.hiddenFields ?? []) {
+    parts.push("--hidden-field", hidden);
+  }
+  if (args.noMenu) {
+    parts.push("--no-menu");
+  }
+  return parts;
+}
+
+/** Builds the vados subcommand and flags for a `contact disable` run. */
+export function buildContactDisableArgs(
+  opts: { source: string },
+): string[] {
+  return ["contact", "disable", "--source", opts.source];
+}
+
 /**
  * Runs the vados binary with the given full argument array.
  * Captures stdout, stderr, exit code, and timing.
@@ -913,12 +1184,13 @@ async function executeVados(
 
   ctx.logger.info("Running vados {command}", { command: commandName });
 
+  const signal = AbortSignal.timeout(timeout);
   // swamp-quality-ignore deno-command
   const cmd = new Deno.Command(vadosBin, {
     args,
     stdout: "piped",
     stderr: "piped",
-    signal: AbortSignal.timeout(timeout),
+    signal,
   });
 
   let stdout = "";
@@ -931,8 +1203,16 @@ async function executeVados(
     stderr = new TextDecoder().decode(result.stderr);
     exitCode = result.code;
   } catch (err) {
-    stderr = (err as Error).message;
-    exitCode = 1;
+    if (!signal.aborted) {
+      // vados never ran, so there is no vados result to record.
+      const reason = err instanceof Deno.errors.NotFound
+        ? `'${vadosBin}' was not found on the worker; install vados 0.7.0 or set the vadosBin global argument`
+        : (err as Error).message;
+      throw new Error(`Could not start vados ${commandName}: ${reason}`);
+    }
+    stderr =
+      `vados ${commandName} was stopped after the ${timeout} ms timeout; raise the timeout global argument (at most 600000)`;
+    exitCode = TIMEOUT_EXIT_CODE;
   }
 
   const durationMs = Date.now() - start;
@@ -1062,6 +1342,30 @@ async function doMenuAddItem(
   );
 }
 
+/** Changes the given fields of a main-menu entry. */
+async function doMenuUpdateItem(
+  args: z.infer<typeof MenuUpdateItemArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildMenuUpdateItemArgs(args, ctx.globalArgs),
+    instanceName("menu-update", args.match),
+  );
+}
+
+/** Removes a main-menu entry. */
+async function doMenuRemoveItem(
+  args: z.infer<typeof MenuRemoveItemArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildMenuRemoveItemArgs(args, ctx.globalArgs),
+    instanceName("menu-remove", args.match),
+  );
+}
+
 /** Replaces the site-wide footer content reference. */
 async function doFooterSet(
   args: z.infer<typeof FooterSetArgsSchema>,
@@ -1182,16 +1486,41 @@ async function doNavbarSet(
   );
 }
 
+/** Publishes a contact form, or changes one. */
+async function doContactEnable(
+  args: z.infer<typeof ContactEnableArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildContactEnableArgs(args, ctx.globalArgs),
+    "contact-enable",
+  );
+}
+
+/** Removes the contact form. */
+async function doContactDisable(
+  _args: Record<string, never>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildContactDisableArgs(ctx.globalArgs),
+    "contact-disable",
+  );
+}
+
 /**
  * Swamp behavior type wrapping the Vados static site generator CLI.
  * Provides typed methods for vados check, generate, page creation, feeds,
  * events, agendas, noindex, image attachment and registration, social links,
- * menu items, footer, search, spare tile, navbar, and Luma events. Each method spawns the vados binary, captures output, and writes
+ * menu items, footer, search, spare tile, navbar, contact form, and Luma
+ * events. Each method spawns the vados binary, captures output, and writes
  * a structured result resource for downstream workflow steps.
  */
 export const behavior = {
   type: "@gklijs/vados" as const,
-  version: "2026.11.02.1",
+  version: "2026.12.11.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -1204,6 +1533,12 @@ export const behavior = {
       toVersion: "2026.11.02.1",
       description:
         "Version bump: vados 0.5.0 support — link checks, page_enable_feed, page_set_event, page_enable_agenda, page_set_noindex, search_enable, spare_tile_set/remove, navbar_set, page_new date/childOrder, Luma event times — no global-argument schema changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.11.1",
+      description:
+        "Version bump: vados 0.6.0 and 0.7.0 support — contact_enable/disable, menu_update_item/remove_item, generate jobs, every recognized social provider, social links to the site's own pages, timeout up to 600000 ms; a vados binary that can't be started now fails the method, and a timed-out run records exit code 124 — existing global arguments stay valid",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -1225,7 +1560,7 @@ export const behavior = {
     },
     generate: {
       description:
-        "Run vados generate — publish a complete site from the source tree into the destination directory, optionally failing on broken links",
+        "Run vados generate — publish a complete site from the source tree into the destination directory, optionally failing on broken links and limiting workers with jobs",
       arguments: GenerateArgsSchema,
       execute: doGenerate,
     },
@@ -1249,7 +1584,7 @@ export const behavior = {
     },
     social_add: {
       description:
-        "Add a social link — use provider+handle for recognized providers (github, linkedin, facebook, youtube, twitter) or url for unrecognized ones",
+        "Add a social link — provider+handle for a provider vados recognizes (github, linkedin, bluesky, mastodon, email and more), or url with icon, brandColor and label for anything else, including a site page such as '/contact'",
       arguments: SocialAddArgsSchema,
       execute: doSocialAdd,
     },
@@ -1269,6 +1604,18 @@ export const behavior = {
         "Append one entry to the main menu (title required for external URLs)",
       arguments: MenuAddItemArgsSchema,
       execute: doMenuAddItem,
+    },
+    menu_update_item: {
+      description:
+        "Change the given fields of a main-menu entry (matched by url substring), keeping the others; can clear title or icon and move it (vados 0.6.0)",
+      arguments: MenuUpdateItemArgsSchema,
+      execute: doMenuUpdateItem,
+    },
+    menu_remove_item: {
+      description:
+        "Remove a main-menu entry (matched by url substring) (vados 0.6.0)",
+      arguments: MenuRemoveItemArgsSchema,
+      execute: doMenuRemoveItem,
     },
     footer_set: {
       description: "Replace the site-wide footer content reference",
@@ -1326,6 +1673,18 @@ export const behavior = {
         "Change the navbar theme and dropdown limit, leaving anything not given as it is (vados 0.5.0)",
       arguments: NavbarSetArgsSchema,
       execute: doNavbarSet,
+    },
+    contact_enable: {
+      description:
+        "Publish a contact form (at /contact with a menu entry unless told otherwise) sending to Netlify Forms, a Cloudflare Worker or a form service of your own; run again to change it, settings left out stay (vados 0.7.0)",
+      arguments: ContactEnableArgsSchema,
+      execute: doContactEnable,
+    },
+    contact_disable: {
+      description:
+        "Remove the contact form; a Cloudflare Worker is left where it is (vados 0.7.0)",
+      arguments: ContactDisableArgsSchema,
+      execute: doContactDisable,
     },
   },
 };

@@ -1,8 +1,8 @@
 manifestVersion: 1
 
 name: "@gklijs/vados"
-version: "2026.11.02.1"
-description: "Wraps the Vados static site generator CLI (check, generate, link checks, pages, feeds, events, agendas, noindex, search, images, social links, menu, footer, navbar, spare tile, Luma events) for use in swamp workflows, with a skill on using them together. Needs vados 0.5.0 or later for the newest methods."
+version: "2026.12.11.1"
+description: "Wraps the Vados static site generator CLI (check, generate, link checks, pages, feeds, events, agendas, noindex, search, images, social links, menu, footer, navbar, spare tile, contact forms, Luma events) for use in swamp workflows, with a skill on using them together. Needs vados 0.7.0 or later for the newest methods."
 repository: "https://github.com/gklijs/vados-swamp"
 license: MIT
 paths:
