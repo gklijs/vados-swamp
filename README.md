@@ -10,17 +10,38 @@ Vados is a Rust tool that generates static HTML sites from a file-tree structure
 swamp extension pull @gklijs/vados
 ```
 
-The `vados` binary must be on the worker. **Use vados 0.7.0 or later** for everything. Older versions run the methods they know:
+The `vados` binary must be on the worker. **Use vados 0.8.1 or later** for everything. Older versions run the methods they know:
 
 | vados | Adds |
 |---|---|
 | 0.5.0 | Link checks, events, agendas, noindex, search, spare tiles, the navbar, Luma event times, the feed's selection flags |
 | 0.6.0 | `generate`'s `jobs`, `menu_update_item`, `menu_remove_item`, and 19 more social providers (Bluesky, Instagram, email, ...) |
 | 0.7.0 | `contact_enable`, `contact_disable`, and social links to the site's own pages, such as `/contact` |
+| 0.8.0 | `page_add_tag`, `page_remove_tag`, `page_new`'s `tags`, `check`'s `weight`, and `page_set_event`'s address parts, `price`, `currency`, `availability`, `validFrom`, `performers` and `organiserUrl` |
+| 0.8.1 | A fix that lets `check`'s `weight` read pages with accented text, where 0.8.0 crashed |
 
-On an older binary, a newer method fails with an unrecognized subcommand or argument in `stderr`.
+On an older binary, a newer method fails with an unrecognized subcommand or argument in `stderr`, followed by the version of vados the worker has. The `version` method records that version too.
 
-This also installs the `vados-site` skill, which teaches agents how to use the methods together: the order of a publish, handling events, contact forms, and when to use `listed` or `noindex`.
+This also installs the `@gklijs/vados-publish` workflow, and the `vados-site` skill, which teaches agents how to use the methods together: the order of a publish, handling events, contact forms, and when to use `listed` or `noindex`.
+
+### Moving to vados 0.8.1
+
+These changes came with 0.8.0; 0.8.1 only fixes bugs.
+
+- **The first `generate` is much slower**: vados 0.8.0 also encodes every image as AVIF, about 4 to 20 CPU seconds a photo, once. The default `timeout` is now 300000 ms (it was 60000), and it can go up to 3600000. A behavior that set `timeout` itself keeps its value, so raise it there for the first run.
+- **Pages no longer load Bulma from a CDN.** vados compiles the stylesheet itself from `colors` in `main.json`. A site made by an earlier `vados init` keeps working, but can move its primary colour to `colors.primary` and drop npm and Sass, as [The stylesheet](https://vados.gklijs.tech/guides/look-and-feel#the-stylesheet) explains.
+- **A strict Content-Security-Policy needs updating** for the speculation rules (and, on diagram pages, Mermaid's import map). See [Hosting](https://vados.gklijs.tech/guides/publishing#hosting).
+- `check` warns about more things: vague link text, skipped heading levels, alt text that says nothing, very long sentences, and social icons with too little contrast. Warnings never fail it.
+
+## Publishing with the workflow
+
+The `@gklijs/vados-publish` workflow runs `check`, then `generate` with `checkLinks`, and stops at the first step vados fails, without generating after a failed check. Pass the name of your behavior as `site`:
+
+```bash
+swamp workflow run @gklijs/vados-publish --input site=my-site
+```
+
+When it succeeds, the site in the behavior's `destination` is ready to deploy. A failed `generate-passed` step means the destination was written but has problems, so don't deploy it. To add deploy steps, copy the workflow and add them after `generate-passed`.
 
 ## Usage
 
@@ -45,16 +66,23 @@ swamp behavior run @gklijs/vados check my-site \
   --input '{"output": "public", "external": true}'
 ```
 
+With `output`, `weight` also reports in `stdout` what a first visit to each page downloads, heaviest first, with the site's median page and an estimate of the CO2 per visit (vados 0.8.1). Set `pageWeightBudget` (in bytes) in `main.json` to have `check` with `output`, and `generate` with `checkLinks`, warn about heavier pages:
+
+```bash
+swamp behavior run @gklijs/vados check my-site \
+  --input '{"output": "public", "weight": true}'
+```
+
 ### Generate (publish a site)
 
 Reads the source and image trees and publishes a complete site to the destination directory:
 
 ```bash
 swamp behavior run @gklijs/vados generate my-site \
-  --input '{"destination": "dist", "checkLinks": true}'
+  --input '{"checkLinks": true}'
 ```
 
-`checkLinks` fails the run if the generated site has broken links. `external` also asks other sites, as warnings only. `jobs` limits the number of workers (it defaults to the available CPUs); `1` works serially.
+The site goes to the `destination` [global argument](#global-arguments). `checkLinks` fails the run if the generated site has broken links. `external` also asks other sites, as warnings only. `jobs` limits the number of workers (it defaults to the available CPUs); `1` works serially.
 
 A failed vados run still finishes the swamp method: read `succeeded` in the [result](#results) to see whether it worked.
 
@@ -67,7 +95,21 @@ swamp behavior run @gklijs/vados page_new my-site \
   --input '{"path": "/blog/hello-world", "title": "Hello World", "content": "hello.md", "date": "2026-11-02"}'
 ```
 
-`date` is `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`. `childOrder` (`order`, `date-desc` or `date-asc`) sets how the new page orders its own children, for example for a blog.
+`date` is `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`. `childOrder` (`order`, `date-desc` or `date-asc`) sets how the new page orders its own children, for example for a blog. `tags` lists the topics the page is about (vados 0.8.0).
+
+### Tags
+
+Each tag gets a page at `/topics/<tag>` listing the pages carrying it, and `/topics` lists every tag (`tags.path` in `main.json` moves them). Tags also go into the site search, the structured data and feeds. Add tags to a page, keeping the ones it has, or remove them however they're written (vados 0.8.0):
+
+```bash
+swamp behavior run @gklijs/vados page_add_tag my-site \
+  --input '{"path": "/blog/hello-world", "tags": ["Accessibility", "Events"]}'
+
+swamp behavior run @gklijs/vados page_remove_tag my-site \
+  --input '{"path": "/blog/hello-world", "tags": ["events"]}'
+```
+
+`Rust` and `rust` are one tag. `page_remove_tag` fails when the page carries none of the tags.
 
 Attach an image to an existing page — either register a new one or reuse a declared image by reference. The first image attached becomes the page hero unless `as` overrides the role:
 
@@ -105,6 +147,13 @@ swamp behavior run @gklijs/vados page_set_event my-site \
 ```
 
 This replaces the page's whole event, so pass every detail again when changing one. Optional details are `end`, `attendance`, `status`, `organiser`, `venue`, `address`, `cost`, `registrationUrl`, `virtualUrl` and `sequence`.
+
+vados 0.8.0 adds the details search engines read for event rich results: the address in parts (`street`, `postalCode`, `locality`, `region`, `country`) instead of one line of `address`, `price` (a number, `0` when free) together with `currency` (such as `EUR`), `availability` (`in-stock`, `sold-out` or `pre-order`), `validFrom` (when registration opens), `performers` and `organiserUrl`. `cost` stays what readers see:
+
+```bash
+swamp behavior run @gklijs/vados page_set_event my-site \
+  --input '{"path": "/agenda/jam", "start": "2027-03-05T14:00:00+01:00", "timeZone": "Europe/Amsterdam", "venue": "Hall", "street": "Street 1", "postalCode": "1234 AB", "locality": "Utrecht", "country": "NL", "cost": "€12.50", "price": 12.5, "currency": "EUR", "performers": ["Alice"]}'
+```
 
 List events on a page, soonest first, with `from`, `depth` and `includeUnlisted` to choose which:
 
@@ -236,6 +285,10 @@ swamp behavior run @gklijs/vados page_luma_event my-site \
 
 Add `start` and `timeZone`, and optionally `end`, to list the event in agendas and calendars.
 
+### Site settings
+
+Some settings have no vados command, so no method either: edit `main.json` for them. Those added in vados 0.8.0 are `colors` (the stylesheet's `primary`, `link`, `info`, `success`, `warning` and `danger`, as hex), `readingTime`, `comfortableTypography`, `pageWeightBudget`, `speculationRules`, `viewTransitions`, `tags.path`, and `author`'s `"type": "organization"` with `logo` and `parentOrganization`. The [configuration reference](https://vados.gklijs.tech/configuration) describes each one; run `check` after a change.
+
 ## Global arguments
 
 | Argument | Default | Description |
@@ -244,7 +297,7 @@ Add `start` and `timeZone`, and optionally `end`, to list the event in agendas a
 | `source` | `root` | Source tree directory (main.json, menu.json, page.json) |
 | `imgSource` | `imgroot` | Image source tree directory (images.json) |
 | `destination` | `public` | Output directory (used by `generate`) |
-| `timeout` | `60000` | Command execution timeout in milliseconds, at most `600000` |
+| `timeout` | `300000` | Command execution timeout in milliseconds, at least `1000` and at most `3600000` |
 
 ## Methods
 
@@ -258,6 +311,8 @@ Add `start` and `timeZone`, and optionally `end`, to list the event in agendas a
 | `page_set_event` | Make a page an event, replacing any event it has (vados 0.5.0) |
 | `page_enable_agenda` | List events on a page (vados 0.5.0) |
 | `page_set_noindex` | Keep a page out of search results and the sitemap (vados 0.5.0) |
+| `page_add_tag` | Tag a page with topics, keeping the tags it has (vados 0.8.0) |
+| `page_remove_tag` | Remove tags from a page (vados 0.8.0) |
 | `image_add` | Register one image with required alt text |
 | `social_add` | Add a social link (recognized or unrecognized provider) |
 | `social_update` | Replace an existing social link |
@@ -273,17 +328,19 @@ Add `start` and `timeZone`, and optionally `end`, to list the event in agendas a
 | `navbar_set` | Change the navbar theme and dropdown limit (vados 0.5.0) |
 | `contact_enable` | Publish a contact form, or change it (vados 0.7.0) |
 | `contact_disable` | Remove the contact form (vados 0.7.0) |
+| `version` | Record the version of the vados binary on the worker |
 
 ## Results
 
 Each method writes a `result` resource with:
 
 - `command` — the full `vados` subcommand executed
-- `exitCode` — process exit code (0 = success, 124 = stopped by the timeout)
+- `exitCode` — process exit code (0 = success, 124 = stopped by the timeout, 101 = vados crashed, which is a vados bug)
 - `stdout` / `stderr` — captured output
 - `durationMs` — wall-clock execution time
 - `succeeded` — whether the command succeeded
 - `ranAt` — ISO timestamp
+- `errors` / `warnings` — for `check` and `generate` only: how many errors and warnings vados reported, link check included. Left out when vados didn't finish (a timeout, a crash or a usage error)
 
 A method finishes successfully even when vados fails, so a workflow should assert on `succeeded` before continuing. The method itself fails only when vados can't be started, for example when `vadosBin` isn't on the worker. A run stopped by the `timeout` is recorded with `exitCode` 124. The `vados-site` skill has a complete example.
 
@@ -292,6 +349,7 @@ Example CEL reference after a `generate` run on a behavior named `my-site`:
 data.latest("my-site", "generate").attributes.succeeded
 data.latest("my-site", "generate").attributes.exitCode
 data.latest("my-site", "generate").attributes.stdout
+data.latest("my-site", "check").attributes.warnings == 0
 ```
 
 ## Development

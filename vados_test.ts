@@ -31,9 +31,11 @@ import {
   buildMenuUpdateItemArgs,
   buildNavbarSetArgs,
   buildPageAddImageArgs,
+  buildPageAddTagArgs,
   buildPageEnableAgendaArgs,
   buildPageEnableFeedArgs,
   buildPageNewArgs,
+  buildPageRemoveTagArgs,
   buildPageSetEventArgs,
   buildPageSetNoindexArgs,
   buildSearchEnableArgs,
@@ -42,27 +44,34 @@ import {
   buildSocialUpdateArgs,
   buildSpareTileRemoveArgs,
   buildSpareTileSetArgs,
+  buildVersionArgs,
   CheckArgsSchema,
   ContactEnableArgsSchema,
+  countFindings,
+  flagValue,
   FooterSetArgsSchema,
   GenerateArgsSchema,
   GlobalArgsSchema,
   ImageAddArgsSchema,
+  isUnknownToVados,
   LumaEventArgsSchema,
   MenuAddItemArgsSchema,
   MenuRemoveItemArgsSchema,
   MenuUpdateItemArgsSchema,
   NavbarSetArgsSchema,
   PageAddImageArgsSchema,
+  PageAddTagArgsSchema,
   PageEnableAgendaArgsSchema,
   PageEnableFeedArgsSchema,
   PageNewArgsSchema,
+  PageRemoveTagArgsSchema,
   PageSetEventArgsSchema,
   SearchEnableArgsSchema,
   SocialAddArgsSchema,
   SocialRemoveArgsSchema,
   SocialUpdateArgsSchema,
   SpareTileSetArgsSchema,
+  SUPPORTED_VADOS,
   TIMEOUT_EXIT_CODE,
   VadosResultSchema,
 } from "./vados.ts";
@@ -75,7 +84,7 @@ Deno.test("GlobalArgsSchema applies correct defaults", () => {
   assertEquals(parsed.source, "root");
   assertEquals(parsed.imgSource, "imgroot");
   assertEquals(parsed.destination, "public");
-  assertEquals(parsed.timeout, 60000);
+  assertEquals(parsed.timeout, 300000);
 });
 
 Deno.test("PageNewArgsSchema requires path and title", () => {
@@ -1226,6 +1235,17 @@ Deno.test("new methods name their result after their target", async () => {
       name: "feed-blog",
     },
     {
+      method: behavior.methods.page_add_tag,
+      args: { path: "/blog/post", tags: ["Rust"] },
+      name: "tag-blog-post",
+    },
+    {
+      method: behavior.methods.page_remove_tag,
+      args: { path: "/blog/post", tags: ["Rust"] },
+      name: "untag-blog-post",
+    },
+    { method: behavior.methods.version, args: {}, name: "version" },
+    {
       method: behavior.methods.page_enable_agenda,
       args: { path: "/agenda" },
       name: "agenda-agenda",
@@ -1302,9 +1322,14 @@ Deno.test("the last upgrade reaches the behavior's version", () => {
   assertEquals(behavior.upgrades.at(-1)?.toVersion, behavior.version);
 });
 
-Deno.test("GlobalArgsSchema allows a timeout up to 600000 ms", () => {
-  assertEquals(GlobalArgsSchema.parse({ timeout: 600000 }).timeout, 600000);
-  assertThrows(() => GlobalArgsSchema.parse({ timeout: 600001 }), Error);
+Deno.test("GlobalArgsSchema allows a timeout up to an hour", () => {
+  assertEquals(GlobalArgsSchema.parse({ timeout: 60000 }).timeout, 60000);
+  assertEquals(
+    GlobalArgsSchema.parse({ timeout: 3600000 }).timeout,
+    3600000,
+  );
+  assertThrows(() => GlobalArgsSchema.parse({ timeout: 3600001 }), Error);
+  assertThrows(() => GlobalArgsSchema.parse({ timeout: 999 }), Error);
 });
 
 Deno.test("buildGenerateArgs passes jobs, which must be at least 1", () => {
@@ -1582,8 +1607,8 @@ Deno.test("buildContactEnableArgs repeats fields and hidden fields", () => {
 });
 
 /** Runs `fn` with `Deno.Command` replaced by one whose `output()` rejects as `fail` decides. */
-async function withFailingCommand<T>(
-  fail: (options: { signal?: AbortSignal }) => Promise<never>,
+async function withCommandOutput<T>(
+  output: (options: { signal?: AbortSignal }) => Promise<Deno.CommandOutput>,
   fn: () => Promise<T>,
 ): Promise<T> {
   const original = Deno.Command;
@@ -1596,7 +1621,7 @@ async function withFailingCommand<T>(
         this.#options = options;
       }
       output() {
-        return fail(this.#options);
+        return output(this.#options);
       }
     },
   });
@@ -1616,7 +1641,7 @@ Deno.test("a missing vados binary fails the method instead of recording a result
     globalArgs: { ...GLOBAL_ARGS, vadosBin: "/nowhere/vados" },
     methodName: "check",
   });
-  const error = await withFailingCommand(
+  const error = await withCommandOutput(
     () => Promise.reject(new Deno.errors.NotFound("No such file")),
     () =>
       assertRejects(() => behavior.methods.check.execute({}, context), Error),
@@ -1625,20 +1650,447 @@ Deno.test("a missing vados binary fails the method instead of recording a result
   assertEquals(getWrittenResources().length, 0);
 });
 
+/** What output() gives once the abort signal fires, given how the run ended. */
+function outputAfterAbort(
+  end: { code: number; signal: Deno.Signal | null },
+  stderr = "",
+) {
+  return ({ signal }: { signal?: AbortSignal }) =>
+    new Promise<Deno.CommandOutput>((resolve) =>
+      signal!.addEventListener("abort", () =>
+        resolve({
+          ...end,
+          success: end.code === 0,
+          stdout: new TextEncoder().encode("warning half a list (/a)\n"),
+          stderr: new TextEncoder().encode(stderr),
+        }))
+    );
+}
+
 Deno.test("a timed-out run is recorded as failed with exit code 124", async () => {
   const { context, getWrittenResources } = contextFor({
     globalArgs: { ...GLOBAL_ARGS, timeout: 1000 },
     methodName: "generate",
   });
-  await withFailingCommand(
-    ({ signal }) =>
-      new Promise<never>((_, reject) =>
-        signal!.addEventListener("abort", () => reject(signal!.reason))
-      ),
+  // Deno kills an aborted command and resolves; it doesn't reject.
+  await withCommandOutput(
+    outputAfterAbort({ code: 143, signal: "SIGTERM" }, "half a line"),
     () => behavior.methods.generate.execute({}, context),
   );
   const data = getWrittenResources()[0].data;
   assertEquals(data.succeeded, false);
   assertEquals(data.exitCode, TIMEOUT_EXIT_CODE);
-  assertStringIncludes(String(data.stderr), "1000 ms timeout");
+  assertStringIncludes(
+    String(data.stderr),
+    "half a line\nvados generate was stopped after the 1000 ms timeout",
+  );
+  assertStringIncludes(String(data.stderr), "at most 3600000");
+  assertEquals(data.stdout, "warning half a list (/a)\n");
+  assertEquals(data.warnings, undefined, "a stopped run has nothing to count");
+});
+
+Deno.test("a run that ends by itself as the timeout fires keeps its result", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: { ...GLOBAL_ARGS, timeout: 1000 },
+    methodName: "generate",
+  });
+  await withCommandOutput(
+    outputAfterAbort({ code: 0, signal: null }),
+    () => behavior.methods.generate.execute({}, context),
+  );
+  const data = getWrittenResources()[0].data;
+  assertEquals([data.succeeded, data.exitCode], [true, 0]);
+  assertEquals(data.stderr, "");
+  assertEquals(data.warnings, 1);
+});
+
+Deno.test("CheckArgsSchema passes weight, which requires output", () => {
+  assertEquals(
+    buildCheckArgs(
+      CheckArgsSchema.parse({ output: "public", weight: true }),
+      ROOTS,
+    ).slice(5),
+    ["--output", "public", "--weight"],
+  );
+  assertThrows(() => CheckArgsSchema.parse({ weight: true }), Error);
+  assertEquals(
+    buildCheckArgs(
+      CheckArgsSchema.parse({ output: "public", weight: false }),
+      ROOTS,
+    )
+      .includes("--weight"),
+    false,
+  );
+});
+
+Deno.test("buildPageNewArgs repeats --tag for each tag", () => {
+  assertEquals(
+    buildPageNewArgs(
+      PageNewArgsSchema.parse({
+        path: "/blog/post",
+        title: "Post",
+        tags: ["Accessibility", " Events "],
+      }),
+      ROOTS,
+    ).slice(-4),
+    ["--tag", "Accessibility", "--tag", "Events"],
+  );
+  assertEquals(
+    buildPageNewArgs({ path: "/a", title: "A" }, ROOTS).includes("--tag"),
+    false,
+  );
+});
+
+Deno.test("tags need a letter or digit", () => {
+  for (const tags of [["!!"], [""], ["  "]]) {
+    assertThrows(
+      () => PageNewArgsSchema.parse({ path: "/a", title: "A", tags }),
+      Error,
+    );
+    assertThrows(
+      () => PageAddTagArgsSchema.parse({ path: "/a", tags }),
+      Error,
+    );
+  }
+  assertEquals(
+    PageAddTagArgsSchema.parse({ path: "/a", tags: ["Één", "C#", "2026"] })
+      .tags,
+    ["Één", "C#", "2026"],
+  );
+});
+
+Deno.test("page_add_tag and page_remove_tag need at least one tag", () => {
+  assertThrows(() => PageAddTagArgsSchema.parse({ path: "/a", tags: [] }));
+  assertThrows(() => PageRemoveTagArgsSchema.parse({ path: "/a", tags: [] }));
+  assertThrows(() => PageAddTagArgsSchema.parse({ tags: ["Rust"] }));
+});
+
+Deno.test("buildPageAddTagArgs and buildPageRemoveTagArgs repeat --tag", () => {
+  const args = { path: "/blog/post", tags: ["Rust", "Events"] };
+  assertEquals(buildPageAddTagArgs(args, ROOTS), [
+    "page",
+    "add-tag",
+    "--source",
+    "root",
+    "--path",
+    "/blog/post",
+    "--tag",
+    "Rust",
+    "--tag",
+    "Events",
+  ]);
+  assertEquals(buildPageRemoveTagArgs(args, ROOTS).slice(0, 2), [
+    "page",
+    "remove-tag",
+  ]);
+  assertEquals(
+    buildPageRemoveTagArgs(args, ROOTS).slice(2),
+    buildPageAddTagArgs(args, ROOTS).slice(2),
+  );
+});
+
+const EVENT = {
+  path: "/agenda/jam",
+  start: "2026-11-05T14:00:00+01:00",
+  timeZone: "Europe/Amsterdam",
+};
+
+Deno.test("buildPageSetEventArgs maps the vados 0.8.0 details", () => {
+  assertEquals(
+    buildPageSetEventArgs(
+      PageSetEventArgsSchema.parse({
+        ...EVENT,
+        organiser: "Group",
+        organiserUrl: "https://example.com",
+        performers: ["Alice", "Bob"],
+        street: "Street 1",
+        postalCode: "1234 AB",
+        locality: "Utrecht",
+        region: "Utrecht",
+        country: "NL",
+        cost: "12.50 euro",
+        price: 12.5,
+        currency: "EUR",
+        availability: "sold-out",
+        validFrom: "2026-10-01T09:00:00+02:00",
+      }),
+      ROOTS,
+    ).slice(10),
+    [
+      "--organiser",
+      "Group",
+      "--organiser-url",
+      "https://example.com",
+      "--street",
+      "Street 1",
+      "--postal-code",
+      "1234 AB",
+      "--locality",
+      "Utrecht",
+      "--region",
+      "Utrecht",
+      "--country",
+      "NL",
+      "--cost",
+      "12.50 euro",
+      "--price",
+      "12.5",
+      "--currency",
+      "EUR",
+      "--availability",
+      "sold-out",
+      "--valid-from",
+      "2026-10-01T09:00:00+02:00",
+      "--performer",
+      "Alice",
+      "--performer",
+      "Bob",
+    ],
+  );
+});
+
+Deno.test("buildPageSetEventArgs passes a free event's price of 0", () => {
+  assertEquals(
+    buildPageSetEventArgs(
+      PageSetEventArgsSchema.parse({ ...EVENT, price: 0, currency: "EUR" }),
+      ROOTS,
+    ).slice(10),
+    ["--price", "0", "--currency", "EUR"],
+  );
+});
+
+Deno.test("PageSetEventArgsSchema refuses an address both as text and in parts", () => {
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({
+        ...EVENT,
+        address: "Street 1, Utrecht",
+        locality: "Utrecht",
+      }),
+    Error,
+    "not both",
+  );
+  PageSetEventArgsSchema.parse({ ...EVENT, address: "Street 1, Utrecht" });
+  PageSetEventArgsSchema.parse({ ...EVENT, locality: "Utrecht" });
+});
+
+Deno.test("PageSetEventArgsSchema wants price and currency together", () => {
+  assertThrows(
+    () => PageSetEventArgsSchema.parse({ ...EVENT, price: 5 }),
+    Error,
+    "go together",
+  );
+  assertThrows(
+    () => PageSetEventArgsSchema.parse({ ...EVENT, currency: "EUR" }),
+    Error,
+    "go together",
+  );
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({ ...EVENT, price: -1, currency: "EUR" }),
+    Error,
+  );
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({ ...EVENT, price: 5, currency: "euro" }),
+    Error,
+    "ISO 4217",
+  );
+  assertThrows(
+    () =>
+      PageSetEventArgsSchema.parse({
+        ...EVENT,
+        availability: "available",
+      }),
+    Error,
+  );
+});
+
+Deno.test("version method runs vados --version", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "version",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "vados 0.8.0\n", code: 0 }],
+    () => behavior.methods.version.execute({}, context),
+  );
+  assertEquals(buildVersionArgs(), ["--version"]);
+  assertEquals(calls[0].args, ["--version"]);
+  const written = getWrittenResources()[0];
+  assertEquals(written.name, "version");
+  assertEquals(written.data.stdout, "vados 0.8.0\n");
+  assertEquals(written.data.command, "vados --version");
+});
+
+Deno.test("flagValue joins a value starting with - to its flag", () => {
+  assertEquals(flagValue("--title", "Hello"), ["--title", "Hello"]);
+  assertEquals(flagValue("--title", "-5 tips"), ["--title=-5 tips"]);
+  assertEquals(flagValue("--match", "--x"), ["--match=--x"]);
+  assertEquals(flagValue("--title", ""), ["--title", ""]);
+  assertEquals(flagValue("--title", "a-b"), ["--title", "a-b"]);
+});
+
+Deno.test("builders keep a value starting with - from reading as a flag", () => {
+  assertEquals(
+    buildPageNewArgs(
+      PageNewArgsSchema.parse({
+        path: "/-draft",
+        title: "-5 tips",
+        tags: ["-rust"],
+      }),
+      { source: "-root", imgSource: "imgroot" },
+    ),
+    [
+      "page",
+      "new",
+      "--source=-root",
+      "--path",
+      "/-draft",
+      "--title=-5 tips",
+      "--tag=-rust",
+    ],
+  );
+  assertEquals(
+    buildPageSetEventArgs(
+      PageSetEventArgsSchema.parse({
+        path: "/jam",
+        start: "2026-11-05T14:00:00+01:00",
+        timeZone: "Europe/Amsterdam",
+        venue: "-Hall",
+        performers: ["-Alice"],
+      }),
+      ROOTS,
+    ).slice(10),
+    ["--venue=-Hall", "--performer=-Alice"],
+  );
+});
+
+const CHECK_OUTPUT = `warning sentence is very long (/a, 51 words)
+error   content file does not exist (/b, x.md)
+error   menu link matches no page (menu.json)
+warning vague link text (/c, "here")
+
+2 error(s), 2 warning(s)
+check failed
+`;
+
+Deno.test("countFindings counts finding lines, not usage errors", () => {
+  assertEquals(countFindings(CHECK_OUTPUT), { errors: 2, warnings: 2 });
+  assertEquals(
+    countFindings("error: unexpected argument '--weight' found\n"),
+    { errors: 0, warnings: 0 },
+  );
+  assertEquals(countFindings(""), { errors: 0, warnings: 0 });
+});
+
+Deno.test("check and generate record how many errors and warnings vados found", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "check",
+  });
+  await withMockedCommand(
+    [{ stdout: CHECK_OUTPUT, code: 1 }],
+    () => behavior.methods.check.execute({}, context),
+  );
+  const data = getWrittenResources()[0].data;
+  assertEquals([data.errors, data.warnings], [2, 2]);
+  VadosResultSchema.parse(data);
+
+  const generated = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "generate",
+  });
+  await withMockedCommand(
+    [{
+      stdout: "",
+      stderr:
+        "error   content file does not exist (/b, x.md)\ngeneration failed: 1 problem(s)\n",
+      code: 1,
+    }],
+    () => behavior.methods.generate.execute({}, generated.context),
+  );
+  const failed = generated.getWrittenResources()[0].data;
+  assertEquals([failed.errors, failed.warnings], [1, 0]);
+});
+
+Deno.test("only check and generate, and only a finished run, get counts", async () => {
+  const other = contextFor({ globalArgs: GLOBAL_ARGS, methodName: "page_new" });
+  await withMockedCommand(
+    [{ stdout: "warning something\n", code: 0 }],
+    () =>
+      behavior.methods.page_new.execute(
+        { path: "/a", title: "A" },
+        other.context,
+      ),
+  );
+  assertEquals(other.getWrittenResources()[0].data.warnings, undefined);
+
+  const crashed = contextFor({ globalArgs: GLOBAL_ARGS, methodName: "check" });
+  await withMockedCommand(
+    [{ stdout: "warning half a list (/a)\n", stderr: "panicked", code: 101 }],
+    () => behavior.methods.check.execute({}, crashed.context),
+  );
+  assertEquals(crashed.getWrittenResources()[0].data.warnings, undefined);
+});
+
+Deno.test("isUnknownToVados spots an older vados refusing a command line", () => {
+  assertEquals(
+    isUnknownToVados(2, "error: unrecognized subcommand 'add-tag'"),
+    true,
+  );
+  assertEquals(
+    isUnknownToVados(2, "error: unexpected argument '--weight' found"),
+    true,
+  );
+  assertEquals(isUnknownToVados(1, "error: unexpected argument"), false);
+  assertEquals(isUnknownToVados(2, "error: invalid value"), false);
+});
+
+Deno.test("a command line vados doesn't know gets the worker's version", async () => {
+  const { context, getWrittenResources } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "page_add_tag",
+  });
+  const { calls } = await withMockedCommand(
+    [
+      {
+        stdout: "",
+        stderr: "error: unrecognized subcommand 'add-tag'\n",
+        code: 2,
+      },
+      { stdout: "vados 0.7.0\n", code: 0 },
+    ],
+    () =>
+      behavior.methods.page_add_tag.execute(
+        { path: "/a", tags: ["Rust"] },
+        context,
+      ),
+  );
+  assertEquals(calls.length, 2);
+  assertEquals(calls[1].args, ["--version"]);
+  const data = getWrittenResources()[0].data;
+  assertEquals(data.exitCode, 2);
+  assertStringIncludes(String(data.stderr), "unrecognized subcommand");
+  assertStringIncludes(String(data.stderr), "worker has vados 0.7.0");
+  assertStringIncludes(
+    String(data.stderr),
+    `made for vados ${SUPPORTED_VADOS}`,
+  );
+});
+
+Deno.test("other failures don't ask for the version", async () => {
+  const { context } = contextFor({
+    globalArgs: GLOBAL_ARGS,
+    methodName: "page_add_tag",
+  });
+  const { calls } = await withMockedCommand(
+    [{ stdout: "", stderr: "/a carries none of these tags\n", code: 1 }],
+    () =>
+      behavior.methods.page_remove_tag.execute(
+        { path: "/a", tags: ["Rust"] },
+        context,
+      ),
+  );
+  assertEquals(calls.length, 1);
 });

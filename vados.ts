@@ -19,12 +19,21 @@
  *
  * Requires vados 0.5.0 or later for the event, agenda, noindex, search,
  * spare tile, navbar and link-check arguments, vados 0.6.0 for `jobs`,
- * menu_update_item, menu_remove_item and the newer social providers, and
- * vados 0.7.0 for the contact form and social links to the site's own pages.
+ * menu_update_item, menu_remove_item and the newer social providers,
+ * vados 0.7.0 for the contact form and social links to the site's own pages,
+ * and vados 0.8.0 for tags, the page weight report and the event details
+ * search engines read (address parts, price, availability, performers).
+ * Use vados 0.8.1: its page weight report no longer crashes on accented text.
  *
  * @module
  */
 import { z } from "npm:zod@4.4.3";
+
+/** Default execution timeout: room for a first generate that encodes AVIF images (vados 0.8.0). */
+export const DEFAULT_TIMEOUT_MS = 300000;
+
+/** Longest allowed execution timeout, one hour. */
+export const MAX_TIMEOUT_MS = 3600000;
 
 /** Global settings shared by every method: binary path, tree locations, and execution timeout. */
 export const GlobalArgsSchema = z.object({
@@ -40,8 +49,10 @@ export const GlobalArgsSchema = z.object({
   destination: z.string().default("public").describe(
     "Path to the output directory (used by generate)",
   ),
-  timeout: z.number().int().min(1000).max(600000).default(60000).describe(
-    "Command execution timeout in milliseconds (at most 600000, for a first generate of an image-heavy site)",
+  timeout: z.number().int().min(1000).max(MAX_TIMEOUT_MS).default(
+    DEFAULT_TIMEOUT_MS,
+  ).describe(
+    "Command execution timeout in milliseconds (at most 3600000). Raise it for a first generate of an image-heavy site, which encodes every image variant, AVIF ones too since vados 0.8.0",
   ),
 });
 
@@ -51,7 +62,7 @@ export const VadosResultSchema = z.object({
     "The full vados subcommand that was executed",
   ),
   exitCode: z.number().describe(
-    "Process exit code (0 = success, 124 = stopped by the timeout)",
+    "Process exit code (0 = success, 124 = stopped by the timeout, 101 = vados crashed)",
   ),
   stdout: z.string().describe("Standard output from vados"),
   stderr: z.string().describe("Standard error from vados"),
@@ -60,9 +71,40 @@ export const VadosResultSchema = z.object({
     "True when exit code is 0",
   ),
   ranAt: z.string().describe("ISO timestamp of when the command ran"),
+  errors: z.number().int().min(0).optional().describe(
+    "check and generate only: how many errors vados reported, link check included",
+  ),
+  warnings: z.number().int().min(0).optional().describe(
+    "check and generate only: how many warnings vados reported, link check included",
+  ),
 });
 
-/** Arguments for `check`: optionally also check the links of a site already generated. Needs vados 0.5.0 for `output`. */
+/** How many errors and warnings a vados run reported. */
+export interface FindingCounts {
+  errors: number;
+  warnings: number;
+}
+
+/**
+ * Counts the findings in vados output. vados prints each finding on a line of
+ * its own that starts with its severity, padded to seven characters
+ * (`error   ...` or `warning ...`); a clap usage error (`error: ...`) is no
+ * finding.
+ */
+export function countFindings(output: string): FindingCounts {
+  const counts: FindingCounts = { errors: 0, warnings: 0 };
+  for (const line of output.split("\n")) {
+    const severity = /^(error|warning) +\S/.exec(line)?.[1];
+    if (severity === "error") {
+      counts.errors++;
+    } else if (severity === "warning") {
+      counts.warnings++;
+    }
+  }
+  return counts;
+}
+
+/** Arguments for `check`: optionally also check the links of a site already generated. Needs vados 0.5.0 for `output`, 0.8.1 for `weight`. */
 export const CheckArgsSchema = z.object({
   output: z.string().min(1).optional().describe(
     "Also check the links of a site already generated in this directory (no network access)",
@@ -70,13 +112,18 @@ export const CheckArgsSchema = z.object({
   external: z.boolean().optional().describe(
     "With output, also ask other sites whether linked pages exist (only ever warnings)",
   ),
+  weight: z.boolean().optional().describe(
+    "With output, also report in stdout what a first visit to each page downloads, heaviest first, with a CO2 estimate (vados 0.8.1; 0.8.0 crashes on pages with accented text)",
+  ),
 }).superRefine((args, ctx) => {
-  if (args.external && args.output === undefined) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["external"],
-      message: "external requires output",
-    });
+  for (const flag of ["external", "weight"] as const) {
+    if (args[flag] && args.output === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: [flag],
+        message: `${flag} requires output`,
+      });
+    }
   }
 });
 
@@ -100,6 +147,15 @@ export const GenerateArgsSchema = z.object({
     });
   }
 });
+
+/** One topic tag: vados refuses (or, for page_new, drops) a tag without a letter or digit. */
+const tagName = z.string().trim().min(1).refine(
+  (tag) => /[\p{L}\p{N}]/u.test(tag),
+  "a tag needs at least one letter or digit",
+);
+
+/** Tags given to a page: each gets a topic page listing the pages carrying it. */
+const tagList = z.array(tagName);
 
 /** Arguments for `page_new`: create a page at a path not yet in the source tree. `imageRef` becomes the page's hero image. */
 export const PageNewArgsSchema = z.object({
@@ -131,6 +187,25 @@ export const PageNewArgsSchema = z.object({
   ),
   childOrder: z.enum(["order", "date-desc", "date-asc"]).optional().describe(
     "How the new page orders its own children (e.g. 'date-desc' for a blog)",
+  ),
+  tags: tagList.optional().describe(
+    "Topics the page is about (e.g. ['Accessibility', 'Events']); each gets a page at /topics/<tag> (vados 0.8.0)",
+  ),
+});
+
+/** Arguments for `page_add_tag`: tag an existing page, keeping the tags it has. Needs vados 0.8.0. */
+export const PageAddTagArgsSchema = z.object({
+  path: z.string().min(1).describe("The page to tag (e.g. '/blog/my-post')"),
+  tags: tagList.min(1).describe(
+    "Tags to add; one the page already carries, however it's written, is kept once",
+  ),
+});
+
+/** Arguments for `page_remove_tag`: remove tags from a page, however they're written. Needs vados 0.8.0. */
+export const PageRemoveTagArgsSchema = z.object({
+  path: z.string().min(1).describe("The page to remove tags from"),
+  tags: tagList.min(1).describe(
+    "Tags to remove, matched however they're written; fails when the page carries none of them",
   ),
 });
 
@@ -499,6 +574,30 @@ export const PageEnableFeedArgsSchema = z.object({
   ),
 });
 
+/** The parts of an event's address, as search engines read it best. Needs vados 0.8.0. */
+export const EventAddressFields = {
+  street: z.string().min(1).optional().describe(
+    "The street and number (vados 0.8.0)",
+  ),
+  postalCode: z.string().min(1).optional().describe(
+    "The postal code (vados 0.8.0)",
+  ),
+  locality: z.string().min(1).optional().describe(
+    "The town or city (vados 0.8.0)",
+  ),
+  region: z.string().min(1).optional().describe(
+    "The province, state or region (vados 0.8.0)",
+  ),
+  country: z.string().min(1).optional().describe(
+    "A two-letter code such as 'NL', or the country's name (vados 0.8.0)",
+  ),
+};
+
+/** The names of the address parts, in the order vados takes them. */
+const EVENT_ADDRESS_PARTS = Object.keys(EventAddressFields) as (
+  keyof typeof EventAddressFields
+)[];
+
 /** Arguments for `page_set_event`: make a page an event, replacing any event it has as a whole. */
 export const PageSetEventArgsSchema = z.object({
   path: z.string().min(1).describe(
@@ -521,14 +620,37 @@ export const PageSetEventArgsSchema = z.object({
   organiser: z.string().min(1).optional().describe(
     "Who organises it; shown as not confirmed when left out",
   ),
+  organiserUrl: z.string().min(1).optional().describe(
+    "The organiser's website, an absolute http(s) URL (vados 0.8.0)",
+  ),
+  performers: z.array(z.string().trim().min(1)).optional().describe(
+    "Who performs or speaks, shown under 'With' (vados 0.8.0)",
+  ),
   venue: z.string().min(1).optional().describe(
     "Where it happens; shown as not confirmed when left out",
   ),
   address: z.string().min(1).optional().describe(
-    "The venue's address; shown as not confirmed when left out",
+    "The venue's address as one line of text; shown as not confirmed when left out. Search engines read the parts (street, postalCode, locality, region, country) best, which can't be combined with this",
   ),
+  ...EventAddressFields,
   cost: z.string().min(1).optional().describe(
-    "What it costs; shown as not confirmed when left out, which never means free",
+    "What it costs, as readers see it; shown as not confirmed when left out, which never means free",
+  ),
+  price: z.number().min(0).optional().describe(
+    "The price as a number for search engines, 0 when free; needs currency (vados 0.8.0)",
+  ),
+  currency: z.string().regex(
+    /^[A-Za-z]{3}$/,
+    "must be a three-letter ISO 4217 code, like EUR",
+  ).optional().describe(
+    "The price's currency as an ISO 4217 code (e.g. 'EUR'); needs price (vados 0.8.0)",
+  ),
+  availability: z.enum(["in-stock", "sold-out", "pre-order"]).optional()
+    .describe(
+      "Whether places or tickets are still available (vados 0.8.0)",
+    ),
+  validFrom: z.string().min(1).optional().describe(
+    "When registration or ticket sales open, with the UTC offset timeZone really shows on that date (vados 0.8.0)",
   ),
   registrationUrl: z.string().min(1).optional().describe(
     "Where to register",
@@ -539,6 +661,27 @@ export const PageSetEventArgsSchema = z.object({
   sequence: z.number().int().min(0).optional().describe(
     "Override the calendar sequence, which vados otherwise raises when the event changes",
   ),
+}).superRefine((args, ctx) => {
+  if (args.address !== undefined) {
+    for (const part of EVENT_ADDRESS_PARTS) {
+      if (args[part] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [part],
+          message:
+            `give the address either as one line of text or in parts, not both: drop address or ${part}`,
+        });
+      }
+    }
+  }
+  if ((args.price === undefined) !== (args.currency === undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      path: [args.price === undefined ? "price" : "currency"],
+      message:
+        "price and currency go together: search engines get neither without the other",
+    });
+  }
 });
 
 /** Arguments for `page_enable_agenda`: list events on a page. */
@@ -689,6 +832,25 @@ type Result = {
   dataHandles: { spec: string; instance: string; name: string }[];
 };
 
+/** Arguments for `version`: none. */
+export const VersionArgsSchema = z.object({});
+
+/** The vados release this extension is made for. */
+export const SUPPORTED_VADOS = "0.8.1";
+
+/** Exit code clap gives a command line it can't read. */
+const USAGE_EXIT_CODE = 2;
+
+/**
+ * Whether vados refused the command line as an older vados refuses a newer
+ * subcommand or flag. The schemas only let valid values through, so that is
+ * what such a refusal means here.
+ */
+export function isUnknownToVados(exitCode: number, stderr: string): boolean {
+  return exitCode === USAGE_EXIT_CODE &&
+    /unrecognized subcommand|unexpected argument/.test(stderr);
+}
+
 /** Exit code recorded when vados is stopped by the timeout, as GNU `timeout` reports it. */
 export const TIMEOUT_EXIT_CODE = 124;
 
@@ -703,18 +865,30 @@ function instanceName(prefix: string, value: string): string {
   return slug ? `${prefix}-${slug}` : prefix;
 }
 
+/**
+ * Builds a flag and its value. A value starting with `-` (a title such as
+ * "-5 tips", a path such as "-draft") is joined to its flag as `--flag=value`,
+ * as vados would otherwise read it as a flag of its own and refuse the run.
+ */
+export function flagValue(flag: string, value: string): string[] {
+  return value.startsWith("-") ? [`${flag}=${value}`] : [flag, value];
+}
+
 /** Builds the vados subcommand and flags for a `check` run. */
 export function buildCheckArgs(
   args: z.infer<typeof CheckArgsSchema>,
   opts: { source: string; imgSource: string },
 ): string[] {
-  const parts = ["check", "--source", opts.source];
-  parts.push("--img-source", opts.imgSource);
+  const parts = ["check", ...flagValue("--source", opts.source)];
+  parts.push(...flagValue("--img-source", opts.imgSource));
   if (args.output) {
-    parts.push("--output", args.output);
+    parts.push(...flagValue("--output", args.output));
   }
   if (args.external) {
     parts.push("--external");
+  }
+  if (args.weight) {
+    parts.push("--weight");
   }
   return parts;
 }
@@ -724,11 +898,11 @@ export function buildGenerateArgs(
   args: z.infer<typeof GenerateArgsSchema>,
   opts: { source: string; imgSource: string; destination: string },
 ): string[] {
-  const parts = ["generate", "--source", opts.source];
-  parts.push("--img-source", opts.imgSource);
-  parts.push("--destination", opts.destination);
+  const parts = ["generate", ...flagValue("--source", opts.source)];
+  parts.push(...flagValue("--img-source", opts.imgSource));
+  parts.push(...flagValue("--destination", opts.destination));
   if (args.jobs !== undefined) {
-    parts.push("--jobs", String(args.jobs));
+    parts.push(...flagValue("--jobs", String(args.jobs)));
   }
   if (args.checkLinks) {
     parts.push("--check-links");
@@ -744,34 +918,75 @@ export function buildPageNewArgs(
   args: z.infer<typeof PageNewArgsSchema>,
   opts: { source: string; imgSource: string },
 ): string[] {
-  const parts: string[] = ["page", "new", "--source", opts.source];
-  parts.push("--path", args.path);
-  parts.push("--title", args.title);
+  const parts: string[] = [
+    "page",
+    "new",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--path", args.path));
+  parts.push(...flagValue("--title", args.title));
   if (args.content) {
-    parts.push("--content", args.content);
+    parts.push(...flagValue("--content", args.content));
   }
   if (args.imageRef) {
-    parts.push("--img-source", opts.imgSource, "--image", args.imageRef);
+    parts.push(
+      ...flagValue("--img-source", opts.imgSource),
+      ...flagValue("--image", args.imageRef),
+    );
   }
   if (args.subTitle) {
-    parts.push("--sub-title", args.subTitle);
+    parts.push(...flagValue("--sub-title", args.subTitle));
   }
   if (args.icon) {
-    parts.push("--icon", args.icon);
+    parts.push(...flagValue("--icon", args.icon));
   }
   if (args.summary) {
-    parts.push("--summary", args.summary);
+    parts.push(...flagValue("--summary", args.summary));
   }
   if (args.order !== undefined) {
-    parts.push("--order", String(args.order));
+    parts.push(...flagValue("--order", String(args.order)));
   }
   if (args.date) {
-    parts.push("--date", args.date);
+    parts.push(...flagValue("--date", args.date));
   }
   if (args.childOrder) {
-    parts.push("--child-order", args.childOrder);
+    parts.push(...flagValue("--child-order", args.childOrder));
   }
+  parts.push(...tagFlags(args.tags));
   return parts;
+}
+
+/** Builds a `--tag` flag for each tag. */
+function tagFlags(tags: string[] | undefined): string[] {
+  return (tags ?? []).flatMap((tag) => flagValue("--tag", tag));
+}
+
+/** Builds the vados subcommand and flags for a `page add-tag` run. */
+export function buildPageAddTagArgs(
+  args: z.infer<typeof PageAddTagArgsSchema>,
+  opts: { source: string },
+): string[] {
+  return [
+    "page",
+    "add-tag",
+    ...flagValue("--source", opts.source),
+    ...flagValue("--path", args.path),
+    ...tagFlags(args.tags),
+  ];
+}
+
+/** Builds the vados subcommand and flags for a `page remove-tag` run. */
+export function buildPageRemoveTagArgs(
+  args: z.infer<typeof PageRemoveTagArgsSchema>,
+  opts: { source: string },
+): string[] {
+  return [
+    "page",
+    "remove-tag",
+    ...flagValue("--source", opts.source),
+    ...flagValue("--path", args.path),
+    ...tagFlags(args.tags),
+  ];
 }
 
 /** Builds the vados subcommand and flags for a `page add-image` run. */
@@ -779,29 +994,33 @@ export function buildPageAddImageArgs(
   args: z.infer<typeof PageAddImageArgsSchema>,
   opts: { source: string; imgSource: string },
 ): string[] {
-  const parts: string[] = ["page", "add-image", "--source", opts.source];
-  parts.push("--img-source", opts.imgSource);
-  parts.push("--path", args.path);
+  const parts: string[] = [
+    "page",
+    "add-image",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--img-source", opts.imgSource));
+  parts.push(...flagValue("--path", args.path));
   if (args.existingReference) {
-    parts.push("--existing-reference", args.existingReference);
+    parts.push(...flagValue("--existing-reference", args.existingReference));
   }
   if (args.fileName) {
-    parts.push("--file-name", args.fileName);
+    parts.push(...flagValue("--file-name", args.fileName));
   }
   if (args.dir) {
-    parts.push("--dir", args.dir);
+    parts.push(...flagValue("--dir", args.dir));
   }
   if (args.altText) {
-    parts.push("--alt-text", args.altText);
+    parts.push(...flagValue("--alt-text", args.altText));
   }
   if (args.as) {
-    parts.push("--as", args.as);
+    parts.push(...flagValue("--as", args.as));
   }
   if (args.caption) {
-    parts.push("--caption", args.caption);
+    parts.push(...flagValue("--caption", args.caption));
   }
   if (args.side) {
-    parts.push("--side", args.side);
+    parts.push(...flagValue("--side", args.side));
   }
   return parts;
 }
@@ -811,14 +1030,18 @@ export function buildImageAddArgs(
   args: z.infer<typeof ImageAddArgsSchema>,
   opts: { imgSource: string },
 ): string[] {
-  const parts: string[] = ["image", "add", "--img-source", opts.imgSource];
+  const parts: string[] = [
+    "image",
+    "add",
+    ...flagValue("--img-source", opts.imgSource),
+  ];
   if (args.dir) {
-    parts.push("--dir", args.dir);
+    parts.push(...flagValue("--dir", args.dir));
   }
-  parts.push("--file-name", args.fileName);
-  parts.push("--alt-text", args.altText);
+  parts.push(...flagValue("--file-name", args.fileName));
+  parts.push(...flagValue("--alt-text", args.altText));
   if (args.title) {
-    parts.push("--title", args.title);
+    parts.push(...flagValue("--title", args.title));
   }
   return parts;
 }
@@ -827,22 +1050,22 @@ export function buildImageAddArgs(
 function socialLinkFlags(args: z.infer<typeof SocialAddArgsSchema>): string[] {
   const parts: string[] = [];
   if (args.provider) {
-    parts.push("--provider", args.provider);
+    parts.push(...flagValue("--provider", args.provider));
   }
   if (args.handle) {
-    parts.push("--handle", args.handle);
+    parts.push(...flagValue("--handle", args.handle));
   }
   if (args.url) {
-    parts.push("--url", args.url);
+    parts.push(...flagValue("--url", args.url));
   }
   if (args.icon) {
-    parts.push("--icon", args.icon);
+    parts.push(...flagValue("--icon", args.icon));
   }
   if (args.brandColor) {
-    parts.push("--brand-color", args.brandColor);
+    parts.push(...flagValue("--brand-color", args.brandColor));
   }
   if (args.label) {
-    parts.push("--label", args.label);
+    parts.push(...flagValue("--label", args.label));
   }
   return parts;
 }
@@ -852,7 +1075,12 @@ export function buildSocialAddArgs(
   args: z.infer<typeof SocialAddArgsSchema>,
   opts: { source: string },
 ): string[] {
-  return ["social", "add", "--source", opts.source, ...socialLinkFlags(args)];
+  return [
+    "social",
+    "add",
+    ...flagValue("--source", opts.source),
+    ...socialLinkFlags(args),
+  ];
 }
 
 /** Builds the vados subcommand and flags for a `social update` run. */
@@ -860,10 +1088,14 @@ export function buildSocialUpdateArgs(
   args: z.infer<typeof SocialUpdateArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["social", "update", "--source", opts.source];
-  parts.push("--match", args.match);
+  const parts: string[] = [
+    "social",
+    "update",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--match", args.match));
   if (args.index !== undefined) {
-    parts.push("--index", String(args.index));
+    parts.push(...flagValue("--index", String(args.index)));
   }
   return [...parts, ...socialLinkFlags(args)];
 }
@@ -873,10 +1105,14 @@ export function buildSocialRemoveArgs(
   args: z.infer<typeof SocialRemoveArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["social", "remove", "--source", opts.source];
-  parts.push("--match", args.match);
+  const parts: string[] = [
+    "social",
+    "remove",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--match", args.match));
   if (args.index !== undefined) {
-    parts.push("--index", String(args.index));
+    parts.push(...flagValue("--index", String(args.index)));
   }
   return parts;
 }
@@ -886,13 +1122,17 @@ export function buildMenuAddItemArgs(
   args: z.infer<typeof MenuAddItemArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["menu", "add-item", "--source", opts.source];
-  parts.push("--url", args.url);
+  const parts: string[] = [
+    "menu",
+    "add-item",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--url", args.url));
   if (args.title) {
-    parts.push("--title", args.title);
+    parts.push(...flagValue("--title", args.title));
   }
   if (args.icon) {
-    parts.push("--icon", args.icon);
+    parts.push(...flagValue("--icon", args.icon));
   }
   return parts;
 }
@@ -902,19 +1142,23 @@ export function buildMenuUpdateItemArgs(
   args: z.infer<typeof MenuUpdateItemArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["menu", "update-item", "--source", opts.source];
-  parts.push("--match", args.match);
+  const parts: string[] = [
+    "menu",
+    "update-item",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--match", args.match));
   if (args.index !== undefined) {
-    parts.push("--index", String(args.index));
+    parts.push(...flagValue("--index", String(args.index)));
   }
   if (args.url) {
-    parts.push("--url", args.url);
+    parts.push(...flagValue("--url", args.url));
   }
   if (args.title) {
-    parts.push("--title", args.title);
+    parts.push(...flagValue("--title", args.title));
   }
   if (args.icon) {
-    parts.push("--icon", args.icon);
+    parts.push(...flagValue("--icon", args.icon));
   }
   if (args.clearTitle) {
     parts.push("--clear-title");
@@ -923,7 +1167,7 @@ export function buildMenuUpdateItemArgs(
     parts.push("--clear-icon");
   }
   if (args.position !== undefined) {
-    parts.push("--position", String(args.position));
+    parts.push(...flagValue("--position", String(args.position)));
   }
   return parts;
 }
@@ -933,10 +1177,14 @@ export function buildMenuRemoveItemArgs(
   args: z.infer<typeof MenuRemoveItemArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["menu", "remove-item", "--source", opts.source];
-  parts.push("--match", args.match);
+  const parts: string[] = [
+    "menu",
+    "remove-item",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--match", args.match));
   if (args.index !== undefined) {
-    parts.push("--index", String(args.index));
+    parts.push(...flagValue("--index", String(args.index)));
   }
   return parts;
 }
@@ -946,7 +1194,12 @@ export function buildFooterSetArgs(
   args: z.infer<typeof FooterSetArgsSchema>,
   opts: { source: string },
 ): string[] {
-  return ["footer", "set", "--source", opts.source, "--content", args.content];
+  return [
+    "footer",
+    "set",
+    ...flagValue("--source", opts.source),
+    ...flagValue("--content", args.content),
+  ];
 }
 
 /** Builds the vados subcommand and flags for a `page add-luma-event` run. */
@@ -954,22 +1207,26 @@ export function buildLumaEventArgs(
   args: z.infer<typeof LumaEventArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts: string[] = ["page", "add-luma-event", "--source", opts.source];
-  parts.push("--path", args.path);
-  parts.push("--event-id", args.eventId);
-  parts.push("--title", args.title);
-  parts.push("--display", args.display);
+  const parts: string[] = [
+    "page",
+    "add-luma-event",
+    ...flagValue("--source", opts.source),
+  ];
+  parts.push(...flagValue("--path", args.path));
+  parts.push(...flagValue("--event-id", args.eventId));
+  parts.push(...flagValue("--title", args.title));
+  parts.push(...flagValue("--display", args.display));
   if (args.buttonLabel) {
-    parts.push("--button-label", args.buttonLabel);
+    parts.push(...flagValue("--button-label", args.buttonLabel));
   }
   if (args.start) {
-    parts.push("--start", args.start);
+    parts.push(...flagValue("--start", args.start));
   }
   if (args.end) {
-    parts.push("--end", args.end);
+    parts.push(...flagValue("--end", args.end));
   }
   if (args.timeZone) {
-    parts.push("--time-zone", args.timeZone);
+    parts.push(...flagValue("--time-zone", args.timeZone));
   }
   return parts;
 }
@@ -980,10 +1237,10 @@ function pageSelectionFlags(
 ): string[] {
   const parts: string[] = [];
   for (const from of args.from ?? []) {
-    parts.push("--from", from);
+    parts.push(...flagValue("--from", from));
   }
   if (args.depth !== undefined) {
-    parts.push("--depth", String(args.depth));
+    parts.push(...flagValue("--depth", String(args.depth)));
   }
   if (args.includeUnlisted) {
     parts.push("--include-unlisted");
@@ -996,16 +1253,16 @@ export function buildPageEnableFeedArgs(
   args: z.infer<typeof PageEnableFeedArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["page", "enable-feed", "--source", opts.source];
-  parts.push("--path", args.path);
+  const parts = ["page", "enable-feed", ...flagValue("--source", opts.source)];
+  parts.push(...flagValue("--path", args.path));
   if (args.title) {
-    parts.push("--title", args.title);
+    parts.push(...flagValue("--title", args.title));
   }
   if (args.limit !== undefined) {
-    parts.push("--limit", String(args.limit));
+    parts.push(...flagValue("--limit", String(args.limit)));
   }
   if (args.siteUrl) {
-    parts.push("--site-url", args.siteUrl);
+    parts.push(...flagValue("--site-url", args.siteUrl));
   }
   parts.push(...pageSelectionFlags(args));
   if (args.summariesOnly) {
@@ -1019,28 +1276,41 @@ export function buildPageSetEventArgs(
   args: z.infer<typeof PageSetEventArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["page", "set-event", "--source", opts.source];
-  parts.push("--path", args.path);
-  parts.push("--start", args.start);
-  parts.push("--time-zone", args.timeZone);
+  const parts = ["page", "set-event", ...flagValue("--source", opts.source)];
+  parts.push(...flagValue("--path", args.path));
+  parts.push(...flagValue("--start", args.start));
+  parts.push(...flagValue("--time-zone", args.timeZone));
   const optional: [string, string | undefined][] = [
     ["--end", args.end],
     ["--attendance", args.attendance],
     ["--status", args.status],
     ["--organiser", args.organiser],
+    ["--organiser-url", args.organiserUrl],
     ["--venue", args.venue],
     ["--address", args.address],
+    ["--street", args.street],
+    ["--postal-code", args.postalCode],
+    ["--locality", args.locality],
+    ["--region", args.region],
+    ["--country", args.country],
     ["--cost", args.cost],
+    ["--price", args.price === undefined ? undefined : String(args.price)],
+    ["--currency", args.currency],
+    ["--availability", args.availability],
+    ["--valid-from", args.validFrom],
     ["--registration-url", args.registrationUrl],
     ["--virtual-url", args.virtualUrl],
   ];
   for (const [flag, value] of optional) {
     if (value) {
-      parts.push(flag, value);
+      parts.push(...flagValue(flag, value));
     }
   }
+  for (const performer of args.performers ?? []) {
+    parts.push(...flagValue("--performer", performer));
+  }
   if (args.sequence !== undefined) {
-    parts.push("--sequence", String(args.sequence));
+    parts.push(...flagValue("--sequence", String(args.sequence)));
   }
   return parts;
 }
@@ -1053,10 +1323,8 @@ export function buildPageEnableAgendaArgs(
   return [
     "page",
     "enable-agenda",
-    "--source",
-    opts.source,
-    "--path",
-    args.path,
+    ...flagValue("--source", opts.source),
+    ...flagValue("--path", args.path),
     ...pageSelectionFlags(args),
   ];
 }
@@ -1066,8 +1334,8 @@ export function buildPageSetNoindexArgs(
   args: z.infer<typeof PageSetNoindexArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["page", "set-noindex", "--source", opts.source];
-  parts.push("--path", args.path);
+  const parts = ["page", "set-noindex", ...flagValue("--source", opts.source)];
+  parts.push(...flagValue("--path", args.path));
   if (args.off) {
     parts.push("--off");
   }
@@ -1079,7 +1347,7 @@ export function buildSearchEnableArgs(
   args: z.infer<typeof SearchEnableArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["search", "enable", "--source", opts.source];
+  const parts = ["search", "enable", ...flagValue("--source", opts.source)];
   parts.push(...pageSelectionFlags(args));
   if (args.noMenu) {
     parts.push("--no-menu");
@@ -1092,12 +1360,12 @@ export function buildSpareTileSetArgs(
   args: z.infer<typeof SpareTileSetArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["spare-tile", "set", "--source", opts.source];
+  const parts = ["spare-tile", "set", ...flagValue("--source", opts.source)];
   if (args.title) {
-    parts.push("--title", args.title);
+    parts.push(...flagValue("--title", args.title));
   }
   for (const link of args.links) {
-    parts.push("--link", link);
+    parts.push(...flagValue("--link", link));
   }
   return parts;
 }
@@ -1106,7 +1374,7 @@ export function buildSpareTileSetArgs(
 export function buildSpareTileRemoveArgs(
   opts: { source: string },
 ): string[] {
-  return ["spare-tile", "remove", "--source", opts.source];
+  return ["spare-tile", "remove", ...flagValue("--source", opts.source)];
 }
 
 /** Builds the vados subcommand and flags for a `navbar set` run. */
@@ -1114,12 +1382,12 @@ export function buildNavbarSetArgs(
   args: z.infer<typeof NavbarSetArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["navbar", "set", "--source", opts.source];
+  const parts = ["navbar", "set", ...flagValue("--source", opts.source)];
   if (args.theme) {
-    parts.push("--theme", args.theme);
+    parts.push(...flagValue("--theme", args.theme));
   }
   if (args.dropdownLimit !== undefined) {
-    parts.push("--dropdown-limit", String(args.dropdownLimit));
+    parts.push(...flagValue("--dropdown-limit", String(args.dropdownLimit)));
   }
   return parts;
 }
@@ -1129,7 +1397,7 @@ export function buildContactEnableArgs(
   args: z.infer<typeof ContactEnableArgsSchema>,
   opts: { source: string },
 ): string[] {
-  const parts = ["contact", "enable", "--source", opts.source];
+  const parts = ["contact", "enable", ...flagValue("--source", opts.source)];
   const single: [string, string | undefined][] = [
     ["--backend", args.backend],
     ["--page", args.page],
@@ -1141,14 +1409,14 @@ export function buildContactEnableArgs(
   ];
   for (const [flag, value] of single) {
     if (value) {
-      parts.push(flag, value);
+      parts.push(...flagValue(flag, value));
     }
   }
   for (const field of args.fields ?? []) {
-    parts.push("--field", field);
+    parts.push(...flagValue("--field", field));
   }
   for (const hidden of args.hiddenFields ?? []) {
-    parts.push("--hidden-field", hidden);
+    parts.push(...flagValue("--hidden-field", hidden));
   }
   if (args.noMenu) {
     parts.push("--no-menu");
@@ -1160,7 +1428,12 @@ export function buildContactEnableArgs(
 export function buildContactDisableArgs(
   opts: { source: string },
 ): string[] {
-  return ["contact", "disable", "--source", opts.source];
+  return ["contact", "disable", ...flagValue("--source", opts.source)];
+}
+
+/** Builds the vados arguments that print its version. */
+export function buildVersionArgs(): string[] {
+  return ["--version"];
 }
 
 /**
@@ -1175,6 +1448,7 @@ async function executeVados(
   ctx: MethodContext,
   args: string[],
   instance: string,
+  options: { countFindings?: boolean } = {},
 ): Promise<Result> {
   const commandName = args[1] && !args[1].startsWith("-")
     ? `${args[0]} ${args[1]}`
@@ -1196,27 +1470,41 @@ async function executeVados(
   let stdout = "";
   let stderr = "";
   let exitCode = 0;
+  let timedOut = false;
 
   try {
     const result = await cmd.output();
     stdout = new TextDecoder().decode(result.stdout);
     stderr = new TextDecoder().decode(result.stderr);
     exitCode = result.code;
+    // Aborting kills vados, and output() then resolves with the signal that
+    // killed it. A run that ended by itself just in time has no such signal.
+    timedOut = signal.aborted && Boolean(result.signal);
   } catch (err) {
     if (!signal.aborted) {
       // vados never ran, so there is no vados result to record.
       const reason = err instanceof Deno.errors.NotFound
-        ? `'${vadosBin}' was not found on the worker; install vados 0.7.0 or set the vadosBin global argument`
+        ? `'${vadosBin}' was not found on the worker; install vados ${SUPPORTED_VADOS} or set the vadosBin global argument`
         : (err as Error).message;
       throw new Error(`Could not start vados ${commandName}: ${reason}`);
     }
-    stderr =
-      `vados ${commandName} was stopped after the ${timeout} ms timeout; raise the timeout global argument (at most 600000)`;
+    timedOut = true;
+  }
+
+  if (timedOut) {
+    // Keep what vados printed before it was stopped.
+    stderr += `${
+      stderr && !stderr.endsWith("\n") ? "\n" : ""
+    }vados ${commandName} was stopped after the ${timeout} ms timeout; raise the timeout global argument (at most ${MAX_TIMEOUT_MS})\n`;
     exitCode = TIMEOUT_EXIT_CODE;
   }
 
   const durationMs = Date.now() - start;
   const succeeded = exitCode === 0;
+
+  if (isUnknownToVados(exitCode, stderr)) {
+    stderr += await versionHint(vadosBin);
+  }
 
   ctx.logger.info("vados {command} {outcome}", {
     command: commandName,
@@ -1233,9 +1521,41 @@ async function executeVados(
     durationMs,
     succeeded,
     ranAt: new Date().toISOString(),
+    // Only a run vados finished (0 passed, 1 found errors) has a complete
+    // list of findings; not one stopped by the timeout, a crash (101) or a
+    // usage error (2).
+    ...(options.countFindings && (exitCode === 0 || exitCode === 1)
+      ? countFindings(`${stdout}\n${stderr}`)
+      : {}),
   });
 
   return { dataHandles: [handle] };
+}
+
+/**
+ * Explains a command line vados didn't know, with the version the worker has:
+ * most likely a vados older than the method or argument needs.
+ */
+async function versionHint(vadosBin: string): Promise<string> {
+  let found = "an unknown version";
+  try {
+    // swamp-quality-ignore deno-command
+    const result = await new Deno.Command(vadosBin, {
+      args: buildVersionArgs(),
+      stdout: "piped",
+      stderr: "null",
+      signal: AbortSignal.timeout(10000),
+    }).output();
+    const version = /\d+\.\d+\.\d+\S*/.exec(
+      new TextDecoder().decode(result.stdout),
+    )?.[0];
+    if (version) {
+      found = version;
+    }
+  } catch {
+    // The hint only adds to the refusal recorded already.
+  }
+  return `\nThe worker has vados ${found}, which doesn't know this method or argument; @gklijs/vados is made for vados ${SUPPORTED_VADOS} (its README lists what each vados version adds).\n`;
 }
 
 /** Validates a vados source tree without writing anything. */
@@ -1243,7 +1563,12 @@ async function doCheck(
   args: z.infer<typeof CheckArgsSchema>,
   ctx: MethodContext,
 ): Promise<Result> {
-  return await executeVados(ctx, buildCheckArgs(args, ctx.globalArgs), "check");
+  return await executeVados(
+    ctx,
+    buildCheckArgs(args, ctx.globalArgs),
+    "check",
+    { countFindings: true },
+  );
 }
 
 /** Generates a complete site from the vados source tree into the destination. */
@@ -1255,6 +1580,7 @@ async function doGenerate(
     ctx,
     buildGenerateArgs(args, ctx.globalArgs),
     "generate",
+    { countFindings: true },
   );
 }
 
@@ -1414,6 +1740,30 @@ async function doPageSetEvent(
   );
 }
 
+/** Tags a page, keeping the tags it has. */
+async function doPageAddTag(
+  args: z.infer<typeof PageAddTagArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageAddTagArgs(args, ctx.globalArgs),
+    instanceName("tag", args.path),
+  );
+}
+
+/** Removes tags from a page. */
+async function doPageRemoveTag(
+  args: z.infer<typeof PageRemoveTagArgsSchema>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(
+    ctx,
+    buildPageRemoveTagArgs(args, ctx.globalArgs),
+    instanceName("untag", args.path),
+  );
+}
+
 /** Lists events on a page. */
 async function doPageEnableAgenda(
   args: z.infer<typeof PageEnableAgendaArgsSchema>,
@@ -1510,17 +1860,25 @@ async function doContactDisable(
   );
 }
 
+/** Records the version of the vados binary on the worker. */
+async function doVersion(
+  _args: Record<string, never>,
+  ctx: MethodContext,
+): Promise<Result> {
+  return await executeVados(ctx, buildVersionArgs(), "version");
+}
+
 /**
  * Swamp behavior type wrapping the Vados static site generator CLI.
- * Provides typed methods for vados check, generate, page creation, feeds,
- * events, agendas, noindex, image attachment and registration, social links,
+ * Provides typed methods for vados check, generate, page creation, tags,
+ * feeds, events, agendas, noindex, image attachment and registration, social links,
  * menu items, footer, search, spare tile, navbar, contact form, and Luma
  * events. Each method spawns the vados binary, captures output, and writes
  * a structured result resource for downstream workflow steps.
  */
 export const behavior = {
   type: "@gklijs/vados" as const,
-  version: "2026.12.11.1",
+  version: "2026.12.24.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -1541,6 +1899,12 @@ export const behavior = {
         "Version bump: vados 0.6.0 and 0.7.0 support — contact_enable/disable, menu_update_item/remove_item, generate jobs, every recognized social provider, social links to the site's own pages, timeout up to 600000 ms; a vados binary that can't be started now fails the method, and a timed-out run records exit code 124 — existing global arguments stay valid",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
+    {
+      toVersion: "2026.12.24.1",
+      description:
+        "Version bump: vados 0.8.0 and 0.8.1 support — page_add_tag/remove_tag, page_new tags, check weight, the newer page_set_event details, a version method, errors and warnings counts, the worker's vados version added to a refused command line, and an @gklijs/vados-publish workflow; a timed-out run now really records exit code 124 (it was 143), values may start with '-'; the default timeout rises to 300000 ms and the maximum to 3600000 ms — existing global arguments stay valid",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
   ],
   resources: {
     result: {
@@ -1554,7 +1918,7 @@ export const behavior = {
   methods: {
     check: {
       description:
-        "Run vados check — validate the source and image trees without writing anything, and optionally the links of a site already generated",
+        "Run vados check — validate the source and image trees without writing anything, and optionally the links and page weight of a site already generated",
       arguments: CheckArgsSchema,
       execute: doCheck,
     },
@@ -1566,7 +1930,7 @@ export const behavior = {
     },
     page_new: {
       description:
-        "Create a new page.json for a path not yet in the source tree (with optional content and hero image)",
+        "Create a new page.json for a path not yet in the source tree (with optional content, hero image and tags)",
       arguments: PageNewArgsSchema,
       execute: doPageNew,
     },
@@ -1636,9 +2000,21 @@ export const behavior = {
     },
     page_set_event: {
       description:
-        "Make a page an event, replacing any event it has as a whole. Details left out show as not confirmed; a change raises the calendar sequence (vados 0.5.0)",
+        "Make a page an event, replacing any event it has as a whole. Details left out show as not confirmed; a change raises the calendar sequence (vados 0.5.0; address parts, price, availability, validFrom, performers and organiserUrl need 0.8.0)",
       arguments: PageSetEventArgsSchema,
       execute: doPageSetEvent,
+    },
+    page_add_tag: {
+      description:
+        "Tag a page with topics, keeping the tags it has; each tag gets a page at /topics/<tag> listing the pages carrying it (vados 0.8.0)",
+      arguments: PageAddTagArgsSchema,
+      execute: doPageAddTag,
+    },
+    page_remove_tag: {
+      description:
+        "Remove tags from a page, however they're written; fails when the page carries none of them (vados 0.8.0)",
+      arguments: PageRemoveTagArgsSchema,
+      execute: doPageRemoveTag,
     },
     page_enable_agenda: {
       description: "List events on a page, soonest first (vados 0.5.0)",
@@ -1685,6 +2061,12 @@ export const behavior = {
         "Remove the contact form; a Cloudflare Worker is left where it is (vados 0.7.0)",
       arguments: ContactDisableArgsSchema,
       execute: doContactDisable,
+    },
+    version: {
+      description:
+        "Record the version of the vados binary on the worker in stdout, to find out which methods and arguments it knows",
+      arguments: VersionArgsSchema,
+      execute: doVersion,
     },
   },
 };

@@ -2,21 +2,24 @@
 name: vados-site
 description: >
   Use when building, changing or publishing a static site with the @gklijs/vados
-  swamp behavior: the order of a publish, broken link checks, events and agendas,
-  rescheduling or cancelling an event, feeds, site search, contact forms, menu
-  changes, and keeping pages out of menus or search engines. Triggers on "vados",
-  "publish the site", "generate the site", "check links", "add an event",
-  "reschedule an event", "cancel an event", "agenda", "calendar", "atom feed",
-  "site search", "contact form", "menu item", "noindex", "unlisted page".
+  swamp behavior: the order of a publish, broken link checks, page weight, events
+  and agendas, rescheduling or cancelling an event, tags and topic pages, feeds,
+  site search, contact forms, menu changes, and keeping pages out of menus or
+  search engines. Triggers on "vados", "publish the site", "generate the site",
+  "check links", "page weight", "add an event", "reschedule an event", "cancel an
+  event", "ticket price", "agenda", "calendar", "tag a page", "topics", "atom
+  feed", "site search", "contact form", "menu item", "noindex", "unlisted page".
 ---
 
 # Vados sites
 
 Use the `@gklijs/vados` methods together to change and publish a site. This needs
-vados 0.7.0 on the worker for everything (0.5.0 for events, search and link checks,
-0.6.0 for menu changes and `jobs`). On an older binary, the newer methods and
-arguments fail with an unrecognized subcommand or argument in `stderr`; check with
-`vados --version` before blaming the input.
+vados 0.8.1 on the worker for everything (0.5.0 for events, search and link checks,
+0.6.0 for menu changes and `jobs`, 0.7.0 for contact forms, 0.8.0 for tags and the
+newer event details, 0.8.1 for page weight, which crashes on accented text in
+0.8.0). On an older binary, the newer methods and arguments fail with an unrecognized
+subcommand or argument in `stderr`; run the `version` method and read its `stdout`
+before blaming the input.
 
 `vados init` is interactive and isn't wrapped. Run it by hand once to scaffold a
 new site, then use the methods.
@@ -33,8 +36,14 @@ swamp data query 'behavior("my-site") && name == "generate"' --select content
 ```
 
 Look at `succeeded` and at both `stdout` and `stderr`: `check` and the link check
-report problems on `stdout`. An `exitCode` of 124 means the run was stopped by the
-`timeout` global argument, not that vados found a problem.
+report problems on `stdout`. For `check` and `generate`, `errors` and `warnings`
+count what vados reported, link check included; they're left out when vados
+didn't finish. An `exitCode` of 2 with "unrecognized subcommand" or "unexpected
+argument" means the worker's vados is too old: `stderr` then names its version. An
+`exitCode` of 124 means the run was stopped by the `timeout` global argument, not
+that vados found a problem. An `exitCode` of 101 with `panicked` in `stderr` is a
+crash in vados itself: tell the user, quoting `stderr`, instead of changing their
+content to get around it.
 
 Methods that add something (`page_new`, `menu_add_item`, `social_add`, `image_add`)
 refuse a duplicate, so running one again records a failure that changed nothing.
@@ -56,12 +65,33 @@ swamp data query "modelName == 'my-site'" --select name
 To check a site that's already generated, run `check` with `output` set to its
 directory. Add `external: true` only when asked to check other sites: problems
 there are only ever warnings, and the requests can take a long time. The `timeout`
-global argument defaults to 60000 ms and allows at most 600000 ms: raise it for
+global argument defaults to 300000 ms and allows at most 3600000 ms: raise it for
 the first `generate` of a site with many images, which has to make every image
-variant. Later runs reuse them.
+variant, AVIF ones included (about 4 to 20 CPU seconds a photo). Later runs reuse
+them. A behavior made before vados 0.8.0 may still set `timeout: 60000` itself,
+which is too short for that first run.
 
-In a workflow, `dependsOn: succeeded` isn't enough, for the reason above. Add an
-assert step after each method:
+`check` with `output` and `weight: true` reports in `stdout` what a first visit to
+each page downloads, heaviest first, with a CO2 estimate. Use it when asked about
+page weight, speed or sustainability. To make pages lighter, suggest fewer or
+smaller images and less third-party content; `pageWeightBudget` in `main.json`
+makes heavier pages a warning.
+
+`check` warns about readability and accessibility too: vague link text, skipped
+heading levels, alt text that says nothing, very long sentences or paragraphs.
+Offer to fix those in the user's content, but don't rewrite their words unasked.
+
+To publish, run the `@gklijs/vados-publish` workflow this extension installs,
+with the behavior's name as `site`. It runs both steps and stops at the first one
+vados fails:
+
+```bash
+swamp workflow run @gklijs/vados-publish --input site=my-site
+```
+
+When it fails, read the failed method's result, as above. To build a workflow of
+your own, `dependsOn: succeeded` isn't enough, for the reason above. Add an assert
+step after each method, as `@gklijs/vados-publish` does:
 
 ```yaml
 jobs:
@@ -111,7 +141,8 @@ jobs:
           message: vados generate or its link check failed
 ```
 
-Deploy steps go after `generate-passed`.
+Deploy steps go after `generate-passed`. To also stop on warnings, assert on
+`data.latest("my-site", "check").attributes.warnings == 0`.
 
 ## Events
 
@@ -124,6 +155,15 @@ free, and a registration link isn't a `virtualUrl`.
 **`start` and `end` need the UTC offset that `timeZone` really shows on that date.**
 Work it out for that date instead of using today's offset: Amsterdam is `+01:00` in
 December but `+02:00` in July. A wrong offset is refused.
+
+**Give search engines the details in the form they read.** When the address is
+known in parts, pass `street`, `postalCode`, `locality`, `region` and `country`
+instead of one line of `address` (never both). When the price is known, pass
+`price` as a number (`0` when confirmed free) with its `currency`, such as `EUR`,
+and keep `cost` for what readers see, such as "€12.50, students €8". `availability`
+(`in-stock`, `sold-out`, `pre-order`), `validFrom` (when registration opens, with the
+right offset like `start`), `performers` and `organiserUrl` are optional too. The
+same rule applies: only what's confirmed.
 
 **`page_set_event` replaces the whole event.** Details left out are removed, so to
 change one detail, first read the page's `page.json`, then pass every detail it
@@ -153,6 +193,32 @@ lists the events below that page. Calendar files need a `siteUrl` in `main.json`
 
 Events hosted on Luma use `page_luma_event`. They only join agendas and calendars
 when given `start` and `timeZone`.
+
+## Tags
+
+`page_new` takes `tags`; `page_add_tag` adds tags to an existing page, keeping the
+ones it has, and `page_remove_tag` removes them. Each tag gets a page at
+`/topics/<tag>` (moved with `tags.path` in `main.json`), and `/topics` lists them
+all. Tags differing only in case or accents are one tag. Reuse the spelling the
+site already has: read other pages' `tags` before adding a new one, because `check`
+warns about tags written differently or differing only by a final `s`.
+
+## Site settings without a method
+
+vados has no command for these `main.json` settings, so edit the file and run
+`check` afterwards: `colors` (hex `primary`, `link`, `info`, `success`, `warning`,
+`danger`), `readingTime`, `comfortableTypography`, `pageWeightBudget`,
+`speculationRules`, `viewTransitions`, `tags.path`, and an `author` with
+`"type": "organization"`, `logo` and `parentOrganization`. The
+[configuration reference](https://vados.gklijs.tech/configuration) describes each.
+
+A site made by an earlier `vados init` may still compile Bulma with npm and Sass.
+It keeps working; moving it to `colors.primary` is the user's call, as
+[The stylesheet](https://vados.gklijs.tech/guides/look-and-feel#the-stylesheet)
+explains. A site with a strict Content-Security-Policy needs it updated for vados
+0.8.0's speculation rules; point the user to
+[Hosting](https://vados.gklijs.tech/guides/publishing#hosting) rather than turning
+`speculationRules` off unasked.
 
 ## Unlisted or noindex
 

@@ -1,0 +1,55 @@
+id: 86a606f4-577a-4a77-af1e-964682973be8
+name: "@gklijs/vados-publish"
+description: Check a vados site, then generate it with a link check, stopping at the first step vados fails
+version: 1
+inputs:
+  properties:
+    site:
+      type: string
+      description: The name of the @gklijs/vados behavior to publish
+  required: ["site"]
+jobs:
+  - name: publish
+    description: Check, then generate
+    steps:
+      - name: check
+        description: Validate the source and image trees
+        task:
+          type: behavior
+          behavior: ${{ inputs.site }}
+          methodName: check
+          inputs: {}
+      - name: check-passed
+        description: Stop when vados check found errors
+        dependsOn:
+          - step: check
+            condition:
+              type: succeeded
+        task:
+          type: assert
+          expr: >-
+            data.latest(inputs.site, "check").attributes.succeeded == true
+          message: vados check found errors
+      - name: generate
+        description: Publish the site and check its links
+        dependsOn:
+          - step: check-passed
+            condition:
+              type: succeeded
+        task:
+          type: behavior
+          behavior: ${{ inputs.site }}
+          methodName: generate
+          inputs:
+            checkLinks: true
+      - name: generate-passed
+        description: Stop when generating or the link check failed
+        dependsOn:
+          - step: generate
+            condition:
+              type: succeeded
+        task:
+          type: assert
+          expr: >-
+            data.latest(inputs.site, "generate").attributes.succeeded == true
+          message: vados generate or its link check failed; don't deploy the destination
